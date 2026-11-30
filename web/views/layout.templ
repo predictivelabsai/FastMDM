@@ -1,0 +1,79 @@
+package views
+
+import "github.com/predictivelabsai/FastMDM/core"
+
+templ Layout(p Page) {
+	<!DOCTYPE html>
+	<html lang="en">
+		<head>
+			<meta charset="utf-8"/>
+			<meta name="viewport" content="width=device-width, initial-scale=1"/>
+			<title>{ p.Title } · FastMDM</title>
+			<link rel="stylesheet" href={ "/static/theme.css?v=" + core.Version }/>
+			<script src="/static/vendor/htmx.min.js" defer></script>
+			<script src={ "/static/app.js?v=" + core.Version } defer></script>
+		</head>
+		<body>
+			<div class="shell">
+				<aside class="side">
+					<a class="brand" href="/">Fast<span>MDM</span></a>
+					<div class="tagline">Bank counterparty demo</div>
+					<nav>
+						@navlink("/", "Home", p.Nav, "home")
+						@navlink("/sources", "Sources", p.Nav, "sources")
+						@navlink("/records", "Records", p.Nav, "records")
+						@navQueue(p)
+						@navlink("/golden", "Golden records", p.Nav, "golden")
+						@navlink("/audit", "Audit", p.Nav, "audit")
+						@navlink("/evals", "Evals", p.Nav, "evals")
+					</nav>
+					<div class="foot">
+						<div class="ver">{ p.Version }</div>
+						<div>Store: { p.StoreKind }</div>
+						if p.LLMEnabled {
+							<div>LLM adjudication on</div>
+						} else {
+							<div>LLM off — mid-band pairs go to the queue</div>
+						}
+					</div>
+				</aside>
+				<main class="main">
+					if p.Err != "" {
+						<div class="notice warn">{ p.Err }</div>
+					}
+					if p.Notice != "" {
+						<div class={ "notice", p.NoticeKind }>{ p.Notice }</div>
+					}
+					{ children... }
+					<p class="credit">FastMDM is an open-source project of Predictive Labs Ltd (UK, company 14857334).</p>
+				</main>
+			</div>
+		</body>
+	</html>
+}
+
+templ navlink(href string, label string, current string, id string) {
+	if current == id {
+		<a class="nav active" href={ href }>{ label }</a>
+	} else {
+		<a class="nav" href={ href }>{ label }</a>
+	}
+}
+
+templ navQueue(p Page) {
+	if p.Nav == "queue" {
+		<a class="nav active" href="/queue">
+			Review queue
+			if p.OpenTasks > 0 {
+				<span class="badge">{ fmtInt(p.OpenTasks) }</span>
+			}
+		</a>
+	} else {
+		<a class="nav" href="/queue">
+			Review queue
+			if p.OpenTasks > 0 {
+				<span class="badge">{ fmtInt(p.OpenTasks) }</span>
+			}
+		</a>
+	}
+}

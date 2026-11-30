@@ -1,0 +1,389 @@
+package views
+
+import (
+	"github.com/predictivelabsai/FastMDM/core/eval"
+	"github.com/predictivelabsai/FastMDM/core/model"
+)
+
+templ Home(d HomeData) {
+	@Layout(d.Page) {
+		<h1>Reconcile legal entities the way a bank data steward would</h1>
+		<p class="lead">
+			FastMDM is a master-data demo. It loads a synthetic bank world — core banking, payments, KYC and a markets book —
+			then merges messy counterparty names into golden records, with a steward queue and lineage for every attribute.
+		</p>
+		<form method="post" action="/demo/load" class="row">
+			<button class="btn" type="submit">Load demo</button>
+			<a class="btn secondary" href="/sources/template.xlsx">Download Excel template</a>
+		</form>
+		if !d.HasWS {
+			<p class="muted small">The demo needs no account. Loading it creates a private workspace in a cookie and runs the matcher.</p>
+		} else {
+			<h2>This workspace</h2>
+			<div class="metrics">
+				<div class="metric"><div class="l">Source rows</div><div class="n">{ fmtInt(d.Stats.Rows) }</div></div>
+				<div class="metric"><div class="l">Auto-merged pairs</div><div class="n">{ fmtInt(d.Stats.AutoMerged) }</div></div>
+				<div class="metric"><div class="l">In the queue</div><div class="n">{ fmtInt(d.Stats.Queued) }</div></div>
+				<div class="metric"><div class="l">Golden records</div><div class="n">{ fmtInt(d.Stats.Goldens) }</div></div>
+			</div>
+			if d.Report.Available {
+				<p class="muted">Against hidden ground truth, pairwise precision is { eval.Pct(d.Report.PairPrecision) } and recall is { eval.Pct(d.Report.PairRecall) }. Mid-band pairs that were not auto-merged wait in the review queue. See <a href="/evals">Evals</a>.</p>
+			}
+			<div class="card">
+				<p>Try the walkthrough: open the <a href="/queue">review queue</a>, approve or reject a borderline pair, then inspect a <a href="/golden">golden record</a> and click an attribute to see its <a href="/golden">lineage</a>.</p>
+			</div>
+		}
+	}
+}
+
+templ Sources(d SourcesData) {
+	@Layout(d.Page) {
+		<h1>Sources</h1>
+		<p class="lead">The bank demo is four feeds. You can also upload your own Excel or CSV and map the columns.</p>
+		<div class="row" style="margin-bottom:16px">
+			<a class="btn" href="/sources/upload">Upload Excel or CSV</a>
+			<a class="btn secondary" href="/sources/template.xlsx">Download template</a>
+		</div>
+		<table class="data">
+			<thead><tr><th>Source</th><th>Description</th><th>Rows</th></tr></thead>
+			<tbody>
+				for _, s := range d.Sources {
+					<tr>
+						<td>{ s.Name }</td>
+						<td class="muted">{ s.Description }</td>
+						<td>{ fmtInt(d.Counts[s.ID]) }</td>
+					</tr>
+				}
+			</tbody>
+		</table>
+		if len(d.Files) > 0 {
+			<h2>Uploaded files</h2>
+			<table class="data">
+				<thead><tr><th>File</th><th>Rows</th><th>Checksum</th><th>Uploaded</th></tr></thead>
+				<tbody>
+					for _, f := range d.Files {
+						<tr>
+							<td>{ f.Filename }</td>
+							<td>{ fmtInt(f.RowCount) }</td>
+							<td class="mono">{ f.Checksum[:min12(f.Checksum)] }</td>
+							<td class="muted">{ fmtTime(f.UploadedAt) }</td>
+						</tr>
+					}
+				</tbody>
+			</table>
+		}
+	}
+}
+
+templ Upload(d UploadData) {
+	@Layout(d.Page) {
+		if d.Token == "" {
+			<h1>Upload a file</h1>
+			<p class="lead">Accepts .xlsx and .csv. After the upload you will map columns onto the FastMDM fields.</p>
+			<form method="post" action="/sources/upload" enctype="multipart/form-data" class="stack">
+				<label>File <input type="file" name="file" accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" required/></label>
+				<button class="btn" type="submit">Continue</button>
+			</form>
+		} else {
+			<h1>Map columns</h1>
+			<p class="lead">File: { d.File }. Guessed mappings are filled in where the headers were recognised.</p>
+			<form method="post" action="/sources/ingest" class="stack">
+				<input type="hidden" name="token" value={ d.Token }/>
+				for _, h := range d.Headers {
+					<label>
+						{ h }
+						<select name={ "map." + h }>
+							<option value="">— ignore —</option>
+							for _, c := range d.Canon {
+								if d.Guess[h] == c {
+									<option value={ c } selected>{ c }</option>
+								} else {
+									<option value={ c }>{ c }</option>
+								}
+							}
+						</select>
+					</label>
+				}
+				<button class="btn" type="submit">Ingest and re-run matching</button>
+			</form>
+			if len(d.Preview) > 0 {
+				<h2>Preview</h2>
+				<table class="data">
+					<thead>
+						<tr>
+							for _, h := range d.Headers {
+								<th>{ h }</th>
+							}
+						</tr>
+					</thead>
+					<tbody>
+						for _, rec := range d.Preview {
+							<tr>
+								for _, h := range d.Headers {
+									<td>{ previewCell(rec, d.Headers, h) }</td>
+								}
+							</tr>
+						}
+					</tbody>
+				</table>
+			}
+		}
+	}
+}
+
+templ Records(d RecordsData) {
+	@Layout(d.Page) {
+		<h1>Source records</h1>
+		<form method="get" action="/records" class="row" style="margin-bottom:16px">
+			<input type="text" name="q" value={ d.Query } placeholder="Search name, LEI, BIC…"/>
+			<button class="btn secondary" type="submit">Search</button>
+			<span class="muted small">{ fmtInt(d.Total) } shown</span>
+		</form>
+		<table class="data">
+			<thead><tr><th>Legal name</th><th>Source</th><th>Country</th><th>LEI</th><th>BIC</th><th>Registry</th></tr></thead>
+			<tbody>
+				for _, r := range d.Rows {
+					<tr>
+						<td><a href={ "/records/" + r.ID }>{ r.LegalName }</a></td>
+						<td>{ SourceLabel(r.SourceSlug) }</td>
+						<td>{ r.Country }</td>
+						<td class="mono">{ r.LEI }</td>
+						<td class="mono">{ r.BIC }</td>
+						<td class="mono">{ r.RegistryNumber }</td>
+					</tr>
+				}
+			</tbody>
+		</table>
+	}
+}
+
+templ Record(p Page, r model.Row, goldenID string) {
+	@Layout(p) {
+		<h1>{ r.LegalName }</h1>
+		<p class="muted">{ SourceLabel(r.SourceSlug) }</p>
+		@rowDL(r)
+		if goldenID != "" {
+			<p><a href={ "/golden/" + goldenID }>Open the golden record this row belongs to</a></p>
+		}
+	}
+}
+
+templ Queue(d QueueData) {
+	@Layout(d.Page) {
+		<h1>Review queue</h1>
+		<p class="lead">Borderline pairs need a steward. Approve a merge, reject a false match, or split two records that should stay distinct.</p>
+		if len(d.Tasks) == 0 {
+			<p class="notice ok">The queue is empty. Load the demo, or approve the walkthrough from the home page.</p>
+		} else {
+			<table class="data">
+				<thead><tr><th>Left</th><th>Right</th><th>Score</th><th>Why</th><th></th></tr></thead>
+				<tbody>
+					for _, it := range d.Tasks {
+						<tr>
+							<td>{ it.Left.LegalName } <div class="muted small">{ SourceLabel(it.Left.SourceSlug) }</div></td>
+							<td>{ it.Right.LegalName } <div class="muted small">{ SourceLabel(it.Right.SourceSlug) }</div></td>
+							<td class="score">{ FmtScore(it.Candidate.Score) }</td>
+							<td class="small">{ it.Candidate.Explanation }</td>
+							<td><a href={ "/queue/" + it.Task.ID }>Review</a></td>
+						</tr>
+					}
+				</tbody>
+			</table>
+		}
+	}
+}
+
+templ Task(d TaskData) {
+	@Layout(d.Page) {
+		<h1>Review a proposed match</h1>
+		<p class="lead">Score { FmtScore(d.Item.Candidate.Score) } · { d.Item.Candidate.Rule } · { d.Item.Candidate.DecidedBy }. { d.Item.Candidate.Explanation }</p>
+		<div class="compare">
+			<div class="card">
+				<h2>{ d.Item.Left.LegalName }</h2>
+				<p class="muted">{ SourceLabel(d.Item.Left.SourceSlug) }</p>
+				@rowDL(d.Item.Left)
+			</div>
+			<div class="card">
+				<h2>{ d.Item.Right.LegalName }</h2>
+				<p class="muted">{ SourceLabel(d.Item.Right.SourceSlug) }</p>
+				@rowDL(d.Item.Right)
+			</div>
+		</div>
+		<form method="post" action={ "/queue/" + d.Item.Task.ID + "/decide" } class="actions">
+			<button class="btn" type="submit" name="action" value="approve">Approve merge</button>
+			<button class="btn secondary" type="submit" name="action" value="reject">Reject</button>
+			<button class="btn warn" type="submit" name="action" value="split" data-confirm="Keep these two records in separate golden records?">Split</button>
+		</form>
+	}
+}
+
+templ Goldens(d GoldensData) {
+	@Layout(d.Page) {
+		<h1>Golden records</h1>
+		<p class="lead">Each golden record is the surviving view of a cluster, with survivorship rules applied to every attribute.</p>
+		<table class="data">
+			<thead><tr><th>Legal name</th><th>Country</th><th>LEI</th><th>Members</th><th>Parent</th></tr></thead>
+			<tbody>
+				for _, g := range d.Goldens {
+					<tr>
+						<td><a href={ "/golden/" + g.ID }>{ g.LegalName }</a></td>
+						<td>{ g.Country }</td>
+						<td class="mono">{ g.LEI }</td>
+						<td>{ fmtInt(d.Sizes[g.ID]) }</td>
+						<td class="small">{ g.ParentName }</td>
+					</tr>
+				}
+			</tbody>
+		</table>
+	}
+}
+
+templ Golden(d GoldenData) {
+	@Layout(d.Page) {
+		<h1>{ d.Golden.LegalName }</h1>
+		<p class="muted">Golden record · version { fmtInt(d.Golden.Version) }</p>
+		if d.Parent != nil {
+			<p>Parent: <a href={ "/golden/" + d.Parent.ID }>{ d.Parent.LegalName }</a></p>
+		}
+		if len(d.Children) > 0 {
+			<p>
+				Children:
+				for i, ch := range d.Children {
+					if i > 0 {
+						{ ", " }
+					}
+					<a href={ "/golden/" + ch.ID }>{ ch.LegalName }</a>
+				}
+			</p>
+		}
+		<h2>Attributes and lineage</h2>
+		<table class="data">
+			<thead><tr><th>Attribute</th><th>Value</th><th>Rule</th><th>Source</th></tr></thead>
+			<tbody>
+				for _, a := range d.Attrs {
+					<tr>
+						<td>{ a.Name }</td>
+						<td>{ a.Value }</td>
+						<td class="small mono">{ a.Rule }</td>
+						<td><a href={ "/records/" + a.SourceRowID }>{ SourceLabel(a.SourceSlug) }</a></td>
+					</tr>
+				}
+			</tbody>
+		</table>
+		<p><a href={ "/golden/" + d.Golden.ID + "/lineage" }>Open the lineage view</a></p>
+		<h2>Member source rows</h2>
+		<table class="data">
+			<thead><tr><th>Legal name</th><th>Source</th><th>LEI</th><th>BIC</th></tr></thead>
+			<tbody>
+				for _, r := range d.Members {
+					<tr>
+						<td><a href={ "/records/" + r.ID }>{ r.LegalName }</a></td>
+						<td>{ SourceLabel(r.SourceSlug) }</td>
+						<td class="mono">{ r.LEI }</td>
+						<td class="mono">{ r.BIC }</td>
+					</tr>
+				}
+			</tbody>
+		</table>
+	}
+}
+
+templ Lineage(d LineageData) {
+	@Layout(d.Page) {
+		<h1>Lineage · { d.Golden.LegalName }</h1>
+		<p class="lead">Every golden attribute traces back to a source row, a file where one exists, and the rule that chose the value.</p>
+		<table class="data">
+			<thead><tr><th>Attribute</th><th>Value</th><th>Rule</th><th>Source row</th><th>When</th></tr></thead>
+			<tbody>
+				for _, ev := range d.Events {
+					<tr>
+						<td>{ ev.Attr }</td>
+						<td>{ ev.Value }</td>
+						<td class="small mono">{ ev.Rule }</td>
+						<td>
+							if ev.SourceRowID != "" {
+								<a href={ "/records/" + ev.SourceRowID }>{ lineageRowName(d.Rows, ev.SourceRowID) }</a>
+								<div class="muted small">{ SourceLabel(ev.SourceSlug) }</div>
+							}
+						</td>
+						<td class="muted small">{ fmtTime(ev.At) }</td>
+					</tr>
+				}
+			</tbody>
+		</table>
+	}
+}
+
+templ Audit(d AuditData) {
+	@Layout(d.Page) {
+		<h1>Audit trail</h1>
+		<p class="lead">An append-only log of demo loads, match runs, uploads and steward decisions.</p>
+		<table class="data">
+			<thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Detail</th></tr></thead>
+			<tbody>
+				for _, ev := range d.Events {
+					<tr>
+						<td class="muted small">{ fmtTime(ev.At) }</td>
+						<td>{ ev.Actor }</td>
+						<td class="mono small">{ ev.Action }</td>
+						<td class="small">{ ev.Detail }</td>
+					</tr>
+				}
+			</tbody>
+		</table>
+	}
+}
+
+templ Evals(d EvalsData) {
+	@Layout(d.Page) {
+		<h1>Precision and recall</h1>
+		if !d.Report.Available {
+			<p class="lead">{ d.Report.Note }</p>
+		} else {
+			<p class="lead">Hidden ground truth for this seeded demo is scored against the current clusters. Steward decisions change the numbers.</p>
+			<div class="metrics">
+				<div class="metric"><div class="l">Precision</div><div class="n">{ eval.Pct(d.Report.PairPrecision) }</div></div>
+				<div class="metric"><div class="l">Recall</div><div class="n">{ eval.Pct(d.Report.PairRecall) }</div></div>
+				<div class="metric"><div class="l">F1</div><div class="n">{ eval.Pct(d.Report.PairF1) }</div></div>
+				<div class="metric"><div class="l">True pairs</div><div class="n">{ fmtInt(d.Report.TruePairs) }</div></div>
+			</div>
+			<table class="data">
+				<thead><tr><th>Measure</th><th>Value</th></tr></thead>
+				<tbody>
+					<tr><td>True positives</td><td>{ fmtInt(d.Report.TruePositives) }</td></tr>
+					<tr><td>False positives</td><td>{ fmtInt(d.Report.FalsePositives) }</td></tr>
+					<tr><td>False negatives</td><td>{ fmtInt(d.Report.FalseNegatives) }</td></tr>
+					<tr><td>Predicted pairs</td><td>{ fmtInt(d.Report.PredictedPairs) }</td></tr>
+					<tr><td>Truth clusters</td><td>{ fmtInt(d.Report.TruthClusters) }</td></tr>
+					<tr><td>Predicted clusters</td><td>{ fmtInt(d.Report.PredClusters) }</td></tr>
+					<tr><td>Rows scored</td><td>{ fmtInt(d.Report.Rows) }</td></tr>
+				</tbody>
+			</table>
+		}
+	}
+}
+
+templ rowDL(r model.Row) {
+	<dl class="kv">
+		<dt>Trading name</dt>
+		<dd>{ emptyDash(r.TradingName) }</dd>
+		<dt>Country</dt>
+		<dd>{ emptyDash(r.Country) }</dd>
+		<dt>Address</dt>
+		<dd>{ emptyDash(r.AddressLine) }</dd>
+		<dt>City</dt>
+		<dd>{ emptyDash(r.City) }</dd>
+		<dt>Postcode</dt>
+		<dd>{ emptyDash(r.Postcode) }</dd>
+		<dt>LEI</dt>
+		<dd class="mono">{ emptyDash(r.LEI) }</dd>
+		<dt>BIC</dt>
+		<dd class="mono">{ emptyDash(r.BIC) }</dd>
+		<dt>Registry</dt>
+		<dd class="mono">{ emptyDash(r.RegistryNumber) }</dd>
+		<dt>Parent</dt>
+		<dd>{ emptyDash(r.ParentName) }</dd>
+		<dt>Normalised</dt>
+		<dd class="mono">{ emptyDash(r.NormalizedName) }</dd>
+	</dl>
+}

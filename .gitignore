@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+/dist
+/shots
+*.exe
+*.test
+.DS_Store
+.idea/
+.vscode/
+__pycache__/

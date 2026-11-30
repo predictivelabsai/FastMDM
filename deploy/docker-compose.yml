@@ -1,0 +1,29 @@
+# Coolify (Docker Compose build pack) service for FastMDM.
+# In Coolify: Base Directory "/deploy", Compose file "/docker-compose.yml"
+# (so the ".." build context is the repo root), domain https://fastmdm.predictivelabs.ai.
+services:
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/web.Dockerfile
+    environment:
+      - ADDR=:8080
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-https://fastmdm.predictivelabs.ai}
+      - DATABASE_URL=${DATABASE_URL}
+      - AUTO_MIGRATE=${AUTO_MIGRATE:-true}
+      - COOKIE_SECURE=${COOKIE_SECURE:-true}
+      - XAI_API_KEY=${XAI_API_KEY:-}
+      - LLM_BASE_URL=${LLM_BASE_URL:-}
+      - LLM_API_KEY=${LLM_API_KEY:-}
+      - AGENT_LLM=${AGENT_LLM:-grok-4.3}
+    expose:
+      - "8080"
+    labels:
+      - coolify.managed=true
+      - coolify.port=8080
+    healthcheck:
+      test: ["CMD", "/fastmdm", "-healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped

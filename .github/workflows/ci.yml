@@ -1,0 +1,38 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.work
+      - name: Install templ
+        run: go install github.com/a-h/templ/cmd/templ@v0.3.1100
+      - name: Generated templ code is up to date
+        run: cd web && templ generate && git diff --exit-code
+      - name: gofmt
+        run: test -z "$(gofmt -l core web)"
+      - run: go vet ./core/... ./web/...
+      - name: Docker build path (core + web workspace)
+        run: |
+          d=$(mktemp -d) && cp -r core web "$d"/ && cd "$d" && go work init ./core ./web && cd web && CGO_ENABLED=0 go build -o /dev/null .
+      - run: go test ./core/... ./web/...
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f deploy/web.Dockerfile -t fastmdm:ci .
+      - name: Runs as non-root
+        run: test "$(docker run --rm --entrypoint id fastmdm:ci -u)" = "65532"
+      - name: Serves /healthz
+        run: |
+          docker run -d --name fm fastmdm:ci
+          for i in $(seq 1 20); do docker exec fm /fastmdm -healthcheck && exit 0; sleep 1; done
+          docker logs fm; exit 1
