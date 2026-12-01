@@ -8,6 +8,15 @@ type Workspace struct {
 	CreatedAt time.Time
 	Seed      int64
 	Label     string
+	Owner     string // email of the signed-in user who created it
+}
+
+// User is a person who can sign in. PasswordHash is bcrypt; plaintext is never stored.
+type User struct {
+	Email        string
+	PasswordHash string
+	Role         string
+	CreatedAt    time.Time
 }
 
 type Source struct {

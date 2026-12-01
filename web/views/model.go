@@ -3,8 +3,12 @@ package views
 import (
 	"fmt"
 
+	"github.com/predictivelabsai/FastMDM/core/agent"
+	"github.com/predictivelabsai/FastMDM/core/artifact"
+	"github.com/predictivelabsai/FastMDM/core/catalog"
 	"github.com/predictivelabsai/FastMDM/core/eval"
 	"github.com/predictivelabsai/FastMDM/core/excel"
+	"github.com/predictivelabsai/FastMDM/core/integrations"
 	"github.com/predictivelabsai/FastMDM/core/model"
 	"github.com/predictivelabsai/FastMDM/core/pipeline"
 )
@@ -21,6 +25,52 @@ type Page struct {
 	Notice      string
 	NoticeKind  string // info, warn, ok
 	Err         string
+	User        string // signed-in email
+	Chat        bool   // the chat page: main area holds chat + canvas
+}
+
+// Card is a suggestion card on the empty chat.
+type Card struct {
+	Title, Sub, Prompt string
+	Primary            bool
+}
+
+type ChatData struct {
+	Page
+	Turns   []agent.Turn
+	HasData bool
+	Rows    int
+	Goldens int
+	Cards   []Card
+	Chips   []string
+	Recent  []*artifact.Artifact
+}
+
+type CatalogueData struct {
+	Page
+	Tab     string
+	Query   string
+	Hits    []catalog.Hit
+	Values  []catalog.Value
+	Quality []catalog.RuleResult
+	Counts  map[string]int
+	HasData bool
+}
+
+type AssetData struct {
+	Page
+	Asset catalog.Asset
+	Up    []catalog.Edge
+	Down  []catalog.Edge
+}
+
+type IntegrationsData struct {
+	Page
+}
+
+type IntegrationData struct {
+	Page
+	It integrations.Integration
 }
 
 type HomeData struct {

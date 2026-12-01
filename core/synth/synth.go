@@ -107,10 +107,10 @@ func Generate(workspaceID string, seed int64) World {
 	rng := rand.New(rand.NewSource(seed))
 	ents := catalog()
 	sources := []model.Source{
-		{ID: "src-core", WorkspaceID: workspaceID, Slug: model.SrcCoreBanking, Name: "Core banking", Description: "Customer master from the core ledger"},
-		{ID: "src-pay", WorkspaceID: workspaceID, Slug: model.SrcPayments, Name: "Payments", Description: "SWIFT / correspondent counterparty feed"},
-		{ID: "src-kyc", WorkspaceID: workspaceID, Slug: model.SrcKYC, Name: "KYC onboarding", Description: "Legal name, LEI and registered address"},
-		{ID: "src-mkt", WorkspaceID: workspaceID, Slug: model.SrcMarkets, Name: "Markets book", Description: "Trading counterparties and child entities"},
+		{ID: workspaceID + "-src-core", WorkspaceID: workspaceID, Slug: model.SrcCoreBanking, Name: "Core banking", Description: "Customer master from the core ledger"},
+		{ID: workspaceID + "-src-pay", WorkspaceID: workspaceID, Slug: model.SrcPayments, Name: "Payments", Description: "SWIFT / correspondent counterparty feed"},
+		{ID: workspaceID + "-src-kyc", WorkspaceID: workspaceID, Slug: model.SrcKYC, Name: "KYC onboarding", Description: "Legal name, LEI and registered address"},
+		{ID: workspaceID + "-src-mkt", WorkspaceID: workspaceID, Slug: model.SrcMarkets, Name: "Markets book", Description: "Trading counterparties and child entities"},
 	}
 	srcBySlug := map[string]model.Source{}
 	for _, s := range sources {
@@ -133,7 +133,7 @@ func Generate(workspaceID string, seed int64) World {
 			parent = parentName[e.ParentKey]
 		}
 		row := model.Row{
-			ID:              fmt.Sprintf("row-%04d", n),
+			ID:              fmt.Sprintf("%s-row-%04d", workspaceID, n), // ids are global primary keys in Postgres
 			WorkspaceID:     workspaceID,
 			SourceID:        src.ID,
 			SourceSlug:      slug,

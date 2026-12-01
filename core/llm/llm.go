@@ -23,16 +23,18 @@ type Client struct {
 	APIKey     string
 	Model      string
 	HTTP       *http.Client
+	StreamHTTP *http.Client
 	configured bool
 }
 
-// FromEnv returns a client when XAI_API_KEY or LLM_API_KEY is set, otherwise a
-// disabled client (Enabled() is false). It never panics on a missing key.
+// KeyEnv is the single environment variable that holds the model API key.
+// Swap the key by changing only this variable and restarting the app.
+const KeyEnv = "XAI_API_KEY"
+
+// FromEnv returns a client when XAI_API_KEY is set, otherwise a disabled
+// client (Enabled() is false). It never panics on a missing key.
 func FromEnv() *Client {
-	key := strings.TrimSpace(os.Getenv("LLM_API_KEY"))
-	if key == "" {
-		key = strings.TrimSpace(os.Getenv("XAI_API_KEY"))
-	}
+	key := strings.TrimSpace(os.Getenv(KeyEnv))
 	base := strings.TrimSpace(os.Getenv("LLM_BASE_URL"))
 	if base == "" {
 		base = DefaultBaseURL
@@ -52,6 +54,7 @@ func FromEnv() *Client {
 		APIKey:     key,
 		Model:      model,
 		HTTP:       &http.Client{Timeout: 25 * time.Second},
+		StreamHTTP: &http.Client{Timeout: 3 * time.Minute},
 		configured: key != "",
 	}
 	return c
@@ -105,7 +108,7 @@ func (c *Client) Adjudicate(ctx context.Context, left, right Pair) (Verdict, err
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return Verdict{}, fmt.Errorf("llm http %d: %s", resp.StatusCode, snippet(b))
+		return Verdict{}, fmt.Errorf("llm http %d: %s", resp.StatusCode, scrub(snippet(b), c.APIKey))
 	}
 	var parsed struct {
 		Choices []struct {
@@ -171,4 +174,32 @@ func snippet(b []byte) string {
 		return s[:180]
 	}
 	return s
+}
+
+// SetConfigured marks a hand-built client as usable (tests and custom wiring).
+func (c *Client) SetConfigured(v bool) { c.configured = v }
+
+// Probe checks the key against GET /models. A rejected key (HTTP 400/401/403)
+// disables the client so the app runs on the built-in assistant instead of
+// failing every request; network errors leave it enabled.
+func (c *Client) Probe(ctx context.Context) error {
+	if !c.Enabled() {
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/models", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return fmt.Errorf("probe: %s", scrub(err.Error(), c.APIKey))
+	}
+	resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
+		c.configured = false
+		return fmt.Errorf("%s rejected by the provider (HTTP %d); language model disabled", KeyEnv, resp.StatusCode)
+	}
+	return nil
 }

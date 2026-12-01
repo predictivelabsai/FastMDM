@@ -1,79 +1,137 @@
 package views
 
-import "github.com/predictivelabsai/FastMDM/core"
+import (
+	"github.com/predictivelabsai/FastMDM/core"
+	"github.com/predictivelabsai/FastMDM/core/integrations"
+)
 
+templ head(title string) {
+	<meta charset="utf-8"/>
+	<meta name="viewport" content="width=device-width, initial-scale=1"/>
+	<meta name="robots" content="noindex"/>
+	<title>{ title } · FastMDM</title>
+	<link rel="icon" href="/static/favicon.svg" type="image/svg+xml"/>
+	<link rel="stylesheet" href={ "/static/theme.css?v=" + core.Version }/>
+	<script src="/static/vendor/htmx.min.js" defer></script>
+	<script src={ "/static/app.js?v=" + core.Version } defer></script>
+}
+
+// Layout is the app shell: left menu (navigation, governance, integrations) and the main area.
+// The chat page puts the conversation and the canvas inside the main area.
 templ Layout(p Page) {
 	<!DOCTYPE html>
 	<html lang="en">
 		<head>
-			<meta charset="utf-8"/>
-			<meta name="viewport" content="width=device-width, initial-scale=1"/>
-			<title>{ p.Title } · FastMDM</title>
-			<link rel="stylesheet" href={ "/static/theme.css?v=" + core.Version }/>
-			<script src="/static/vendor/htmx.min.js" defer></script>
-			<script src={ "/static/app.js?v=" + core.Version } defer></script>
+			@head(p.Title)
 		</head>
-		<body>
-			<div class="shell">
-				<aside class="side">
-					<a class="brand" href="/">Fast<span>MDM</span></a>
-					<div class="tagline">Bank counterparty demo</div>
-					<nav>
-						@navlink("/", "Home", p.Nav, "home")
-						@navlink("/sources", "Sources", p.Nav, "sources")
-						@navlink("/records", "Records", p.Nav, "records")
+		<body class={ templ.KV("is-chat", p.Chat) }>
+			<div class="app" id="app">
+				<aside class="side" id="side">
+					<div class="side-top">
+						<a class="brand" href="/">Fast<span>MDM</span></a>
+						<div class="tagline">AI master data for banks</div>
+						<a class="newchat" href="/chat/new" title="Start a new conversation">+ New chat</a>
+					</div>
+					<nav class="side-nav">
+						<div class="nav-h">Workspace</div>
+						@navlink("/", "Chat", p.Nav, "chat", "chat")
+						@navlink("/overview", "Overview", p.Nav, "home", "grid")
+						@navlink("/sources", "Sources & uploads", p.Nav, "sources", "upload")
+						@navlink("/records", "Source records", p.Nav, "records", "rows")
 						@navQueue(p)
-						@navlink("/golden", "Golden records", p.Nav, "golden")
-						@navlink("/audit", "Audit", p.Nav, "audit")
-						@navlink("/evals", "Evals", p.Nav, "evals")
+						@navlink("/golden", "Golden records", p.Nav, "golden", "star")
+						@navlink("/audit", "Audit trail", p.Nav, "audit", "clock")
+						@navlink("/evals", "Evals", p.Nav, "evals", "target")
+						<div class="nav-h">Data Catalogue / Semantic layer</div>
+						@navlink("/catalogue", "Data catalogue", p.Nav, "catalogue", "book")
+						@navlink("/catalogue?tab=semantic", "Semantic layer", p.Nav, "semantic", "layers")
+						@navlink("/catalogue?tab=glossary", "Business glossary", p.Nav, "glossary", "quote")
+						@navlink("/catalogue?tab=quality", "Data quality", p.Nav, "quality", "check")
+						<div class="nav-h">Integrations</div>
+						for _, it := range integrations.All() {
+							<a class={ "nav", templ.KV("active", p.Nav == "int-"+it.Key) } href={ templ.SafeURL("/integrations/" + it.Key) }>
+								<span class={ "logo", "logo-" + it.Key }></span>{ it.Name }<span class="stub">stub</span>
+							</a>
+						}
 					</nav>
 					<div class="foot">
-						<div class="ver">{ p.Version }</div>
-						<div>Store: { p.StoreKind }</div>
+						if p.User != "" {
+							<div class="who" title={ p.User }>{ p.User }</div>
+							<form method="post" action="/logout"><button class="linkbtn" type="submit">Sign out</button></form>
+						}
+						<div class="ver">{ p.Version } · { p.StoreKind }</div>
 						if p.LLMEnabled {
-							<div>LLM adjudication on</div>
+							<div class="llm on">Grok connected</div>
 						} else {
-							<div>LLM off — mid-band pairs go to the queue</div>
+							<div class="llm off">LLM off · built-in assistant</div>
 						}
 					</div>
 				</aside>
-				<main class="main">
-					if p.Err != "" {
-						<div class="notice warn">{ p.Err }</div>
-					}
-					if p.Notice != "" {
-						<div class={ "notice", p.NoticeKind }>{ p.Notice }</div>
-					}
+				<button class="side-toggle" type="button" data-toggle-side aria-label="Menu">☰</button>
+				if p.Chat {
 					{ children... }
-					<p class="credit">FastMDM is an open-source project of Predictive Labs Ltd (UK, company 14857334).</p>
-				</main>
+				} else {
+					<main class="main" id="main">
+						<div class="page">
+							if p.Err != "" {
+								<div class="notice warn">{ p.Err }</div>
+							}
+							if p.Notice != "" {
+								<div class={ "notice", p.NoticeKind }>{ p.Notice }</div>
+							}
+							{ children... }
+							<p class="credit">FastMDM is open source (Apache-2.0) from Predictive Labs Ltd (UK, company 14857334).</p>
+						</div>
+					</main>
+				}
 			</div>
 		</body>
 	</html>
 }
 
-templ navlink(href string, label string, current string, id string) {
-	if current == id {
-		<a class="nav active" href={ href }>{ label }</a>
-	} else {
-		<a class="nav" href={ href }>{ label }</a>
-	}
+templ navlink(href string, label string, current string, id string, icon string) {
+	<a class={ "nav", templ.KV("active", current == id) } href={ templ.SafeURL(href) }><span class={ "ico", "i-" + icon }></span>{ label }</a>
 }
 
 templ navQueue(p Page) {
-	if p.Nav == "queue" {
-		<a class="nav active" href="/queue">
-			Review queue
-			if p.OpenTasks > 0 {
-				<span class="badge">{ fmtInt(p.OpenTasks) }</span>
-			}
-		</a>
-	} else {
-		<a class="nav" href="/queue">
-			Review queue
-			if p.OpenTasks > 0 {
-				<span class="badge">{ fmtInt(p.OpenTasks) }</span>
-			}
-		</a>
-	}
+	<a class={ "nav", templ.KV("active", p.Nav == "queue") } href="/queue">
+		<span class="ico i-inbox"></span>Review queue
+		if p.OpenTasks > 0 {
+			<span class="badge">{ fmtInt(p.OpenTasks) }</span>
+		}
+	</a>
+}
+
+templ Login(errMsg string, next string, email string, version string) {
+	<!DOCTYPE html>
+	<html lang="en">
+		<head>
+			@head("Sign in")
+		</head>
+		<body class="login-body">
+			<main class="login">
+				<div class="login-card">
+					<div class="brand big">Fast<span>MDM</span></div>
+					<p class="muted">AI-assisted master data management for bank legal entities and counterparties.</p>
+					if errMsg != "" {
+						<div class="notice warn" role="alert">{ errMsg }</div>
+					}
+					<form method="post" action="/login" class="stack" id="login-form">
+						<input type="hidden" name="next" value={ next }/>
+						<label>
+							Email
+							<input type="email" name="email" value={ email } autocomplete="username" required autofocus/>
+						</label>
+						<label>
+							Password
+							<input type="password" name="password" autocomplete="current-password" required/>
+						</label>
+						<button class="btn wide" type="submit">Sign in</button>
+					</form>
+					<p class="muted small">Demo access is by invitation. { version }</p>
+				</div>
+				<p class="credit">Open source (Apache-2.0) · Predictive Labs Ltd, UK</p>
+			</main>
+		</body>
+	</html>
 }

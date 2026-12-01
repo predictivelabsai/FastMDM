@@ -75,3 +75,11 @@ func TestSoundexAndUnionFind(t *testing.T) {
 		t.Fatalf("clusters %d", len(u.Clusters()))
 	}
 }
+
+func TestScoreIgnoresSpacing(t *testing.T) {
+	a := Record{ID: "a", NormalizedName: "NORD TIDE MARKETS", Country: "EE"}
+	b := Record{ID: "b", NormalizedName: "NORDTIDE MARKETS", Country: "EE"}
+	if f := Score(a, b); f.NameJW != 1 || f.TokenJaccard != 1 {
+		t.Fatalf("%+v", f)
+	}
+}

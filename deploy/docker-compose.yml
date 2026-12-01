@@ -14,8 +14,12 @@ services:
       - COOKIE_SECURE=${COOKIE_SECURE:-true}
       - XAI_API_KEY=${XAI_API_KEY:-}
       - LLM_BASE_URL=${LLM_BASE_URL:-}
-      - LLM_API_KEY=${LLM_API_KEY:-}
       - AGENT_LLM=${AGENT_LLM:-grok-4.3}
+      - ADMIN_EMAIL=${ADMIN_EMAIL:-}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      - ADMIN_PASSWORD_HASH=${ADMIN_PASSWORD_HASH:-}
+      - SESSION_SECRET=${SESSION_SECRET:-}
+      - WORKSPACE_TTL_DAYS=${WORKSPACE_TTL_DAYS:-14}
     expose:
       - "8080"
     labels:

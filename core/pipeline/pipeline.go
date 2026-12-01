@@ -3,10 +3,12 @@ package pipeline
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/predictivelabsai/FastMDM/core/llm"
@@ -24,16 +26,22 @@ type Stats struct {
 	AutoMerged int
 	Queued     int
 	LLMJudged  int
-	Goldens    int
-	Clusters   int
-	LLMEnabled bool
-	LLMError   string
-	Seed       int64
+	Implied    int
+	// RuleRejected counts mid-band pairs kept apart by a hard rule (different LEIs).
+	RuleRejected int
+	Goldens      int
+	Clusters     int
+	LLMEnabled   bool
+	LLMError     string
+	Seed         int64
 }
 
 type Service struct {
 	Store store.Store
 	LLM   *llm.Client
+	// NoLLMOnMatch skips LLM adjudication during matching (the chat agent can still
+	// ask the model about one pair). Useful when a fast demo load matters more.
+	NoLLMOnMatch bool
 }
 
 func New(st store.Store, client *llm.Client) *Service {
@@ -42,14 +50,39 @@ func New(st store.Store, client *llm.Client) *Service {
 
 // LoadDemo creates a workspace, generates the bank scenario, and runs matching.
 func (s *Service) LoadDemo(ctx context.Context, seed int64) (model.Workspace, Stats, error) {
+	return s.LoadDemoFor(ctx, seed, "")
+}
+
+// ResetDemo replaces everything in workspace id with a fresh demo world, keeping
+// the same id (so the browser cookie stays valid) and owner.
+func (s *Service) ResetDemo(ctx context.Context, id, owner string, seed int64) (model.Workspace, Stats, error) {
+	if err := s.Store.DeleteWorkspace(ctx, id); err != nil {
+		return model.Workspace{}, Stats{}, err
+	}
+	return s.loadDemo(ctx, id, seed, owner)
+}
+
+// LoadDemoFor is LoadDemo with the workspace owned by owner (the signed-in email).
+func (s *Service) LoadDemoFor(ctx context.Context, seed int64, owner string) (model.Workspace, Stats, error) {
+	return s.loadDemo(ctx, store.NewID(), seed, owner)
+}
+
+// CreateEmpty makes an empty workspace owned by owner (for a chat that has not loaded data yet).
+func (s *Service) CreateEmpty(ctx context.Context, owner string) (model.Workspace, error) {
+	ws := model.Workspace{ID: store.NewID(), CreatedAt: time.Now().UTC(), Label: "Empty workspace", Owner: owner}
+	return ws, s.Store.CreateWorkspace(ctx, ws)
+}
+
+func (s *Service) loadDemo(ctx context.Context, id string, seed int64, owner string) (model.Workspace, Stats, error) {
 	if seed == 0 {
 		seed = synth.DefaultSeed
 	}
 	ws := model.Workspace{
-		ID:        store.NewID(),
+		ID:        id,
 		CreatedAt: time.Now().UTC(),
 		Seed:      seed,
 		Label:     "Bank counterparty demo",
+		Owner:     owner,
 	}
 	if err := s.Store.CreateWorkspace(ctx, ws); err != nil {
 		return ws, Stats{}, err
@@ -121,7 +154,7 @@ func (s *Service) MatchWorkspace(ctx context.Context, workspaceID string) (Stats
 	if err != nil {
 		return Stats{}, err
 	}
-	stats := Stats{Rows: len(rows), LLMEnabled: s.LLM != nil && s.LLM.Enabled()}
+	stats := Stats{Rows: len(rows), LLMEnabled: s.LLM != nil && s.LLM.Enabled() && !s.NoLLMOnMatch}
 	recs := make([]match.Record, len(rows))
 	byID := map[string]model.Row{}
 	for i, r := range rows {
@@ -134,12 +167,6 @@ func (s *Service) MatchWorkspace(ctx context.Context, workspaceID string) (Stats
 		return stats, err
 	}
 	prev := map[string]model.Candidate{}
-	pairKey := func(a, b string) string {
-		if a > b {
-			a, b = b, a
-		}
-		return a + "|" + b
-	}
 	for _, c := range existing {
 		prev[pairKey(c.LeftID, c.RightID)] = c
 	}
@@ -148,101 +175,135 @@ func (s *Service) MatchWorkspace(ctx context.Context, workspaceID string) (Stats
 		return stats, err
 	}
 
-	pairs := blockedPairs(recs)
-	var cands []model.Candidate
-	var tasks []model.StewardTask
-	uf := match.NewUnionFind(rowIDs(rows))
-
-	for _, p := range pairs {
+	type scored struct {
+		a, b match.Record
+		f    match.Features
+		band string
+	}
+	var all []scored
+	for _, p := range blockedPairs(recs) {
 		a, b := recs[p[0]], recs[p[1]]
 		f := match.Score(a, b)
 		band := match.Decision(f)
 		if band == "reject" {
 			continue
 		}
-		feat, _ := json.Marshal(f)
-		c := model.Candidate{
-			ID:           store.NewID(),
-			WorkspaceID:  workspaceID,
-			LeftID:       a.ID,
-			RightID:      b.ID,
-			Score:        f.Combined,
-			FeaturesJSON: string(feat),
-			Rule:         f.Rule,
-			Proposed:     band,
-			Status:       "queued",
-			DecidedBy:    "rule",
+		all = append(all, scored{a, b, f, band})
+	}
+	sort.SliceStable(all, func(i, j int) bool { return all[i].f.Combined > all[j].f.Combined })
+
+	uf := match.NewUnionFind(rowIDs(rows))
+	var cands []model.Candidate
+	var tasks []model.StewardTask
+	newCand := func(x scored) model.Candidate {
+		feat, _ := json.Marshal(x.f)
+		return model.Candidate{
+			ID: store.NewID(), WorkspaceID: workspaceID, LeftID: x.a.ID, RightID: x.b.ID,
+			Score: x.f.Combined, FeaturesJSON: string(feat), Rule: x.f.Rule, Proposed: x.band,
+			Status: "queued", DecidedBy: "rule",
 		}
-		if old, ok := prev[pairKey(a.ID, b.ID)]; ok && (old.Status == "approved" || old.Status == "rejected" || old.DecidedBy == "steward") {
+	}
+
+	// Pass 1: honour earlier steward decisions and apply high-confidence rule merges.
+	var mid []scored
+	for _, x := range all {
+		c := newCand(x)
+		if old, ok := prev[pairKey(x.a.ID, x.b.ID)]; ok && (old.DecidedBy == "steward" || old.DecidedBy == "llm") {
 			c.ID, c.Status, c.DecidedBy, c.Explanation, c.Proposed = old.ID, old.Status, old.DecidedBy, old.Explanation, old.Proposed
 			if c.Status == "approved" || c.Status == "auto_merged" {
-				uf.Union(a.ID, b.ID)
+				uf.Union(x.a.ID, x.b.ID)
 				stats.AutoMerged++
 			}
 			cands = append(cands, c)
 			continue
 		}
-		if band == "merge" {
+		if x.band == "merge" {
 			c.Status = "auto_merged"
-			c.Explanation = ruleExplain(f)
-			uf.Union(a.ID, b.ID)
+			c.Explanation = ruleExplain(x.f)
+			uf.Union(x.a.ID, x.b.ID)
 			stats.AutoMerged++
-		} else {
-			// Mid-band: ask the LLM when configured.
-			if stats.LLMEnabled && !f.Conflict {
-				v, err := s.LLM.Adjudicate(ctx, toPair(byID[a.ID]), toPair(byID[b.ID]))
-				if err != nil {
-					if stats.LLMError == "" {
-						stats.LLMError = err.Error()
-					}
-					c.Explanation = "LLM unavailable; sent to the steward queue."
-				} else {
-					stats.LLMJudged++
-					c.DecidedBy = "llm"
-					c.Explanation = v.Reason
-					switch v.Decision {
-					case "merge":
-						c.Status = "auto_merged"
-						c.Proposed = "merge"
-						uf.Union(a.ID, b.ID)
-						stats.AutoMerged++
-					case "distinct":
-						c.Status = "rejected"
-						c.Proposed = "reject"
-					default:
-						c.Status = "queued"
-						c.Explanation = v.Reason
-					}
-				}
-			} else if c.Explanation == "" {
-				c.Explanation = ruleExplain(f)
+			cands = append(cands, c)
+			continue
+		}
+		mid = append(mid, x)
+	}
+
+	// Pass 2: mid-band pairs. Pairs already linked through other merges are "implied"
+	// and do not reach the queue. The rest go to the LLM (bounded, concurrent) or the queue.
+	var open []scored
+	for _, x := range mid {
+		if x.a.LEI != "" && x.b.LEI != "" && x.a.LEI != x.b.LEI {
+			// Two different LEIs are two different legal entities (GLEIF assigns one LEI per entity).
+			c := newCand(x)
+			c.Status, c.Proposed = "rejected", "reject"
+			c.Rule = "lei_conflict"
+			c.Explanation = "Different LEIs, so these are separate legal entities (often a parent and its subsidiary or a sibling)."
+			stats.RuleRejected++
+			cands = append(cands, c)
+			continue
+		}
+		if uf.Find(x.a.ID) == uf.Find(x.b.ID) {
+			c := newCand(x)
+			c.Status = "implied"
+			c.Explanation = "Already linked to the same golden record through other matches."
+			stats.Implied++
+			cands = append(cands, c)
+			continue
+		}
+		open = append(open, x)
+	}
+	// Likely matches first: pairs without an identifier conflict lead the queue.
+	sort.SliceStable(open, func(i, j int) bool { return !open[i].f.Conflict && open[j].f.Conflict })
+	verdicts := make([]*llm.Verdict, len(open))
+	if stats.LLMEnabled {
+		verdicts, stats.LLMError = s.adjudicate(ctx, len(open), func(i int) (llm.Pair, llm.Pair, bool) {
+			return toPair(byID[open[i].a.ID]), toPair(byID[open[i].b.ID]), !open[i].f.Conflict
+		})
+	}
+	for i, x := range open {
+		c := newCand(x)
+		if v := verdicts[i]; v != nil {
+			stats.LLMJudged++
+			c.DecidedBy = "llm"
+			c.Explanation = v.Reason
+			switch v.Decision {
+			case "merge":
+				c.Status, c.Proposed = "auto_merged", "merge"
+				uf.Union(x.a.ID, x.b.ID)
+				stats.AutoMerged++
+			case "distinct":
+				c.Status, c.Proposed = "rejected", "reject"
+			default:
+				c.DecidedBy = "rule"
 			}
-			if c.Status == "queued" {
+		} else if stats.LLMEnabled && !x.f.Conflict {
+			c.Explanation = "LLM unavailable or over budget; sent to the steward queue. " + ruleExplain(x.f)
+		} else {
+			c.Explanation = ruleExplain(x.f)
+		}
+		if c.Status == "queued" {
+			if uf.Find(x.a.ID) == uf.Find(x.b.ID) {
+				c.Status = "implied"
+				c.Explanation = "Already linked to the same golden record through other matches."
+				stats.Implied++
+			} else {
 				stats.Queued++
 				tasks = append(tasks, model.StewardTask{
 					ID: store.NewID(), WorkspaceID: workspaceID, CandidateID: c.ID,
-					Status: "open", LeftID: a.ID, RightID: b.ID,
+					Status: "open", LeftID: x.a.ID, RightID: x.b.ID,
 				})
 			}
 		}
 		cands = append(cands, c)
 	}
 
-	// Also honour previously approved steward decisions if we re-run after an upload.
-	// (Fresh demo has none yet.)
-
-	// Keep historical steward tasks so the audit of decisions is not wiped on a re-run.
-	seenTaskCand := map[string]bool{}
-	for _, t := range tasks {
-		seenTaskCand[t.CandidateID] = true
-	}
+	// Keep historical steward tasks so the record of decisions survives a re-run.
 	for _, t := range closedTasks {
 		if t.Status != "open" {
 			tasks = append(tasks, t)
-			seenTaskCand[t.CandidateID] = true
 		}
 	}
-	sort.Slice(cands, func(i, j int) bool { return cands[i].Score > cands[j].Score })
+	sort.SliceStable(cands, func(i, j int) bool { return cands[i].Score > cands[j].Score })
 	if err := s.Store.ReplaceCandidates(ctx, workspaceID, cands); err != nil {
 		return stats, err
 	}
@@ -250,7 +311,7 @@ func (s *Service) MatchWorkspace(ctx context.Context, workspaceID string) (Stats
 		return stats, err
 	}
 	stats.Candidates = len(cands)
-	if err := s.rebuildFromUnion(ctx, workspaceID, rows, uf, "rule"); err != nil {
+	if err := s.rebuildFromUnion(ctx, workspaceID, rows, uf, "match"); err != nil {
 		return stats, err
 	}
 	goldens, _ := s.Store.ListGoldens(ctx, workspaceID)
@@ -260,30 +321,107 @@ func (s *Service) MatchWorkspace(ctx context.Context, workspaceID string) (Stats
 	_ = s.Store.InsertAudit(ctx, model.AuditEvent{
 		ID: store.NewID(), WorkspaceID: workspaceID, At: time.Now().UTC(),
 		Actor: "system", Action: "match.ran",
-		Detail: fmt.Sprintf("candidates=%d auto=%d queued=%d llm=%d", stats.Candidates, stats.AutoMerged, stats.Queued, stats.LLMJudged),
+		Detail: fmt.Sprintf("candidates=%d auto=%d implied=%d rule_rejected=%d queued=%d llm=%d", stats.Candidates, stats.AutoMerged, stats.Implied, stats.RuleRejected, stats.Queued, stats.LLMJudged),
 	})
 	return stats, nil
 }
 
-func (s *Service) rebuildFromUnion(ctx context.Context, workspaceID string, rows []model.Row, uf *match.UnionFind, reason string) error {
+// LLM budget for one match run: at most LLMMaxPairs calls, LLMWorkers at a time,
+// and LLMBudget of wall time. Pairs left over go to the steward queue.
+var (
+	LLMMaxPairs = 80
+	LLMWorkers  = 6
+	LLMBudget   = 40 * time.Second
+)
+
+func pairKey(a, b string) string {
+	if a > b {
+		a, b = b, a
+	}
+	return a + "|" + b
+}
+
+// stableID derives a UUID-shaped id from parts so golden and cluster ids survive rebuilds.
+func stableID(parts ...string) string {
+	h := sha256.Sum256([]byte(strings.Join(parts, "|")))
+	b := h[:16]
+	b[6] = (b[6] & 0x0f) | 0x50
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+func (s *Service) rebuildFromUnion(ctx context.Context, workspaceID string, rows []model.Row, uf *match.UnionFind, decisionID string) error {
 	groups := uf.Clusters()
 	var clusters []model.Cluster
-	// Stable cluster IDs: sort member IDs and hash-like join is messy; new IDs each rebuild is OK
-	// as long as we also rebuild goldens and lineage in the same step.
 	for _, members := range groups {
 		sort.Strings(members)
-		clusters = append(clusters, model.Cluster{ID: store.NewID(), WorkspaceID: workspaceID, MemberIDs: members})
+		clusters = append(clusters, model.Cluster{ID: stableID("cluster", workspaceID, members[0]), WorkspaceID: workspaceID, MemberIDs: members})
 	}
 	sort.Slice(clusters, func(i, j int) bool { return clusters[i].MemberIDs[0] < clusters[j].MemberIDs[0] })
+
+	// Previous goldens, so unchanged records keep their version and do not get duplicate lineage.
+	prevGoldens, _ := s.Store.ListGoldens(ctx, workspaceID)
+	prevVersion := map[string]int{}
+	prevAttr := map[string]map[string]string{}
+	for _, g := range prevGoldens {
+		prevVersion[g.ID] = g.Version
+		attrs, _ := s.Store.ListGoldenAttrs(ctx, g.ID)
+		m := map[string]string{}
+		for _, a := range attrs {
+			m[a.Name] = a.Value + "\x00" + a.SourceRowID
+		}
+		prevAttr[g.ID] = m
+	}
+
 	if err := s.Store.ReplaceClusters(ctx, workspaceID, clusters); err != nil {
 		return err
 	}
 	goldens, attrs, lineage := survivorship(workspaceID, rows, clusters)
 	linkParents(goldens, rows, clusters)
+
+	byGolden := map[string][]model.GoldenAttr{}
+	for _, a := range attrs {
+		byGolden[a.GoldenID] = append(byGolden[a.GoldenID], a)
+	}
+	changedAttr := map[string]map[string]bool{}
+	for i := range goldens {
+		g := &goldens[i]
+		old, existed := prevAttr[g.ID]
+		changed := map[string]bool{}
+		for _, a := range byGolden[g.ID] {
+			if !existed || old[a.Name] != a.Value+"\x00"+a.SourceRowID {
+				changed[a.Name] = true
+			}
+		}
+		if existed && len(old) != len(byGolden[g.ID]) {
+			changed["_shape"] = true
+		}
+		switch {
+		case !existed:
+			g.Version = 1
+		case len(changed) > 0:
+			g.Version = prevVersion[g.ID] + 1
+		default:
+			g.Version = prevVersion[g.ID]
+		}
+		changedAttr[g.ID] = changed
+	}
+	version := map[string]int{}
+	for _, g := range goldens {
+		version[g.ID] = g.Version
+	}
+	var keep []model.LineageEvent
+	for _, ev := range lineage {
+		if changedAttr[ev.GoldenID][ev.Attr] {
+			ev.Version = version[ev.GoldenID]
+			ev.DecisionID = decisionID
+			keep = append(keep, ev)
+		}
+	}
 	if err := s.Store.ReplaceGoldens(ctx, workspaceID, goldens, attrs); err != nil {
 		return err
 	}
-	return s.Store.InsertLineage(ctx, lineage)
+	return s.Store.InsertLineage(ctx, keep)
 }
 
 // unionFromStore rebuilds a union-find from auto-merged and approved candidates,
@@ -311,6 +449,9 @@ func (s *Service) Decide(ctx context.Context, workspaceID, taskID, action, actor
 	cand, err := s.Store.GetCandidate(ctx, workspaceID, task.CandidateID)
 	if err != nil {
 		return err
+	}
+	if task.Status != "open" {
+		return fmt.Errorf("task already decided (%s)", task.Status)
 	}
 	now := time.Now().UTC()
 	task.DecidedAt = &now
@@ -348,7 +489,7 @@ func (s *Service) Decide(ctx context.Context, workspaceID, taskID, action, actor
 	if err != nil {
 		return err
 	}
-	if err := s.rebuildFromUnion(ctx, workspaceID, rows, uf, "steward"); err != nil {
+	if err := s.rebuildFromUnion(ctx, workspaceID, rows, uf, task.ID); err != nil {
 		return err
 	}
 	return s.Store.InsertAudit(ctx, model.AuditEvent{
@@ -377,7 +518,7 @@ func survivorship(workspaceID string, rows []model.Row, clusters []model.Cluster
 		if len(members) == 0 {
 			continue
 		}
-		g := model.Golden{ID: store.NewID(), WorkspaceID: workspaceID, ClusterID: cl.ID, Version: 1}
+		g := model.Golden{ID: stableID("golden", workspaceID, cl.MemberIDs[0]), WorkspaceID: workspaceID, ClusterID: cl.ID, Version: 1}
 		add := func(name, value, rule, rowID, slug, fileID string) {
 			if value == "" {
 				return
@@ -582,4 +723,50 @@ func ruleExplain(f match.Features) string {
 	default:
 		return fmt.Sprintf("Fuzzy name similarity is %.2f (Jaro-Winkler %.2f, tokens %.2f, address %.2f).", f.Combined, f.NameJW, f.TokenJaccard, f.AddressJW)
 	}
+}
+
+// adjudicate asks the model about up to LLMMaxPairs pairs, LLMWorkers at a time,
+// within LLMBudget. It returns one verdict per pair (nil when skipped or failed)
+// and the first error text seen.
+func (s *Service) adjudicate(ctx context.Context, n int, pair func(i int) (llm.Pair, llm.Pair, bool)) ([]*llm.Verdict, string) {
+	out := make([]*llm.Verdict, n)
+	if n == 0 {
+		return out, ""
+	}
+	bctx, cancel := context.WithTimeout(ctx, LLMBudget)
+	defer cancel()
+	var mu sync.Mutex
+	firstErr := ""
+	sem := make(chan struct{}, LLMWorkers)
+	var wg sync.WaitGroup
+	asked := 0
+	for i := 0; i < n && asked < LLMMaxPairs; i++ {
+		l, r, ok := pair(i)
+		if !ok {
+			continue
+		}
+		asked++
+		wg.Add(1)
+		go func(i int, l, r llm.Pair) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-bctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			v, err := s.LLM.Adjudicate(bctx, l, r)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if firstErr == "" {
+					firstErr = err.Error()
+				}
+				return
+			}
+			out[i] = &v
+		}(i, l, r)
+	}
+	wg.Wait()
+	return out, firstErr
 }

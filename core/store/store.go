@@ -5,6 +5,7 @@ package store
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/predictivelabsai/FastMDM/core/model"
 )
@@ -17,6 +18,13 @@ type Store interface {
 
 	CreateWorkspace(ctx context.Context, ws model.Workspace) error
 	GetWorkspace(ctx context.Context, id string) (model.Workspace, error)
+	// DeleteWorkspacesBefore removes demo workspaces created before t and returns how many.
+	DeleteWorkspacesBefore(ctx context.Context, t time.Time) (int, error)
+	// DeleteWorkspace removes one workspace and everything in it.
+	DeleteWorkspace(ctx context.Context, id string) error
+
+	UpsertUser(ctx context.Context, u model.User) error
+	GetUser(ctx context.Context, email string) (model.User, error)
 
 	InsertSources(ctx context.Context, srcs []model.Source) error
 	ListSources(ctx context.Context, workspaceID string) ([]model.Source, error)

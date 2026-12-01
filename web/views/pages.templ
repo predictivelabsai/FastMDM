@@ -7,7 +7,7 @@ import (
 
 templ Home(d HomeData) {
 	@Layout(d.Page) {
-		<h1>Reconcile legal entities the way a bank data steward would</h1>
+		<h1>Overview</h1>
 		<p class="lead">
 			FastMDM is a master-data demo. It loads a synthetic bank world — core banking, payments, KYC and a markets book —
 			then merges messy counterparty names into golden records, with a steward queue and lineage for every attribute.
@@ -17,7 +17,7 @@ templ Home(d HomeData) {
 			<a class="btn secondary" href="/sources/template.xlsx">Download Excel template</a>
 		</form>
 		if !d.HasWS {
-			<p class="muted small">The demo needs no account. Loading it creates a private workspace in a cookie and runs the matcher.</p>
+			<p class="muted small">Loading the demo creates a private workspace for this browser session and runs the matcher. You can also do this from the <a href="/">chat</a>.</p>
 		} else {
 			<h2>This workspace</h2>
 			<div class="metrics">
@@ -138,6 +138,7 @@ templ Records(d RecordsData) {
 			<input type="text" name="q" value={ d.Query } placeholder="Search name, LEI, BIC…"/>
 			<button class="btn secondary" type="submit">Search</button>
 			<span class="muted small">{ fmtInt(d.Total) } shown</span>
+			@exports("records")
 		</form>
 		<table class="data">
 			<thead><tr><th>Legal name</th><th>Source</th><th>Country</th><th>LEI</th><th>BIC</th><th>Registry</th></tr></thead>
@@ -171,7 +172,8 @@ templ Record(p Page, r model.Row, goldenID string) {
 templ Queue(d QueueData) {
 	@Layout(d.Page) {
 		<h1>Review queue</h1>
-		<p class="lead">Borderline pairs need a steward. Approve a merge, reject a false match, or split two records that should stay distinct.</p>
+		<p class="lead">Borderline pairs need a steward. Approve a merge, reject a false match, or split two records that should stay distinct. Pairs with two different LEIs are kept apart automatically.</p>
+		<div class="row" style="margin-bottom:12px">@exports("queue")</div>
 		if len(d.Tasks) == 0 {
 			<p class="notice ok">The queue is empty. Load the demo, or approve the walkthrough from the home page.</p>
 		} else {
@@ -221,6 +223,7 @@ templ Goldens(d GoldensData) {
 	@Layout(d.Page) {
 		<h1>Golden records</h1>
 		<p class="lead">Each golden record is the surviving view of a cluster, with survivorship rules applied to every attribute.</p>
+		<div class="row" style="margin-bottom:12px">@exports("golden")</div>
 		<table class="data">
 			<thead><tr><th>Legal name</th><th>Country</th><th>LEI</th><th>Members</th><th>Parent</th></tr></thead>
 			<tbody>
@@ -386,4 +389,8 @@ templ rowDL(r model.Row) {
 		<dt>Normalised</dt>
 		<dd class="mono">{ emptyDash(r.NormalizedName) }</dd>
 	</dl>
+}
+
+templ exports(name string) {
+	<span class="exports small">Download <a href={ templ.SafeURL("/export/" + name + ".csv") } download>CSV</a> · <a href={ templ.SafeURL("/export/" + name + ".xlsx") } download>Excel</a></span>
 }

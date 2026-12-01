@@ -1,0 +1,288 @@
+package views
+
+import (
+	"github.com/predictivelabsai/FastMDM/core/catalog"
+	"github.com/predictivelabsai/FastMDM/core/integrations"
+)
+
+templ Catalogue(d CatalogueData) {
+	@Layout(d.Page) {
+		<h1>Data Catalogue / Semantic layer</h1>
+		<p class="lead">The governed assets behind FastMDM's golden counterparty: where records come from, how they flow through matching, who owns them, what the business terms mean, and the metrics computed on top. Ported from FastDataGov.</p>
+		<div class="tabs" role="tablist">
+			@tab("/catalogue", "Assets & lineage", d.Tab == "assets")
+			@tab("/catalogue?tab=semantic", "Semantic layer", d.Tab == "semantic")
+			@tab("/catalogue?tab=glossary", "Business glossary", d.Tab == "glossary")
+			@tab("/catalogue?tab=quality", "Data quality", d.Tab == "quality")
+		</div>
+		<form method="get" action="/catalogue" class="row search-row">
+			<input type="hidden" name="tab" value="search"/>
+			<input type="search" name="q" value={ d.Query } placeholder="Search assets, fields, terms, metrics…"/>
+			<button class="btn secondary" type="submit">Search</button>
+		</form>
+		switch d.Tab {
+			case "search":
+				<h2>{ fmtInt(len(d.Hits)) } results for “{ d.Query }”</h2>
+				<table class="data">
+					<thead><tr><th>Type</th><th>Name</th><th>Where</th><th>Description</th></tr></thead>
+					<tbody>
+						for _, h := range d.Hits {
+							<tr><td><span class={ "pill", "k-" + h.Kind }>{ h.Kind }</span></td><td>{ h.Name }</td><td class="small mono">{ h.Where }</td><td class="small">{ h.Text }</td></tr>
+						}
+					</tbody>
+				</table>
+			case "semantic":
+				<h2>Entities</h2>
+				<table class="data">
+					<thead><tr><th>Entity</th><th>Table</th><th>Key</th><th>Description</th></tr></thead>
+					<tbody>
+						for _, e := range catalog.Entities() {
+							<tr><td>{ e.Name }</td><td class="mono small">{ e.Table }</td><td class="mono small">{ e.PrimaryKey }</td><td class="small">{ e.Description }</td></tr>
+						}
+					</tbody>
+				</table>
+				<h2>Metrics</h2>
+				if !d.HasData {
+					<p class="muted small">Values appear once the workspace has data. Load the demo from the chat.</p>
+				}
+				<table class="data">
+					<thead><tr><th>Metric</th><th>Value</th><th>Definition</th><th>Expression</th></tr></thead>
+					<tbody>
+						for _, v := range d.Values {
+							<tr id={ v.Metric.Key }>
+								<td><strong>{ v.Metric.Name }</strong><div class="mono small muted">{ v.Metric.Key }</div></td>
+								<td class="score">{ metricText(v, d.HasData) }</td>
+								<td class="small">{ v.Metric.Description }</td>
+								<td class="mono small">{ v.Metric.Expr }</td>
+							</tr>
+						}
+					</tbody>
+				</table>
+				<h2>Dimensions</h2>
+				<table class="data">
+					<thead><tr><th>Dimension</th><th>Entity</th><th>Column</th><th>Values</th></tr></thead>
+					<tbody>
+						for _, x := range catalog.Dimensions() {
+							<tr><td>{ x.Name }</td><td class="small">{ x.Entity }</td><td class="mono small">{ x.Column }</td><td class="small">{ x.Description }</td></tr>
+						}
+					</tbody>
+				</table>
+			case "glossary":
+				<div class="glossary">
+					for _, t := range catalog.Terms() {
+						<div class="card term" id={ t.Key }>
+							<div class="row between"><h3>{ t.Name }</h3><span class={ "pill", t.Status }>{ t.Status }</span></div>
+							<p>{ t.Definition }</p>
+							<p class="muted small">
+								{ t.Domain } · owner { t.Owner }
+								if len(t.Synonyms) > 0 {
+									· also called { joinTitles(t.Synonyms) }
+								}
+							</p>
+						</div>
+					}
+				</div>
+			case "quality":
+				if !d.HasData {
+					<p class="muted">Load the demo or upload a file to run the rules.</p>
+				}
+				<table class="data">
+					<thead><tr><th>Rule</th><th>Field</th><th>Severity</th><th>Checked</th><th>Pass rate</th><th>Failures (examples)</th></tr></thead>
+					<tbody>
+						for _, r := range d.Quality {
+							<tr>
+								<td><strong>{ r.Rule.Name }</strong><div class="small muted">{ r.Rule.Description }</div></td>
+								<td class="mono small">{ r.Rule.Field }</td>
+								<td><span class={ "pill", "sev-" + r.Rule.Severity }>{ r.Rule.Severity }</span></td>
+								<td>{ fmtInt(r.Checked) }</td>
+								<td class="score">{ fmtPct(r.Rate()) }</td>
+								<td class="mono small">{ joinTitles(r.Failures) }</td>
+							</tr>
+						}
+					</tbody>
+				</table>
+			default:
+				<h2>Lineage: sources → FastMDM → consumers</h2>
+				<div class="lineage-map">
+					for _, layer := range []string{"source", "mdm", "consumption"} {
+						<div class="lm-col">
+							<div class="lm-h">{ layerName(layer) }</div>
+							for _, a := range catalog.Assets() {
+								if a.Layer == layer {
+									<a class={ "lm-node", "p-" + platformClass(a.Platform) } href={ templ.SafeURL("/catalogue/" + a.Key) }>
+										<span class="lm-p">{ a.Platform }</span>
+										<span class="lm-n">{ a.Name }</span>
+										<span class="lm-q mono">{ a.QualifiedName }</span>
+										if a.SourceSlug != "" && d.Counts[a.SourceSlug] > 0 {
+											<span class="lm-c">{ fmtInt(d.Counts[a.SourceSlug]) } records in this workspace</span>
+										}
+									</a>
+								}
+							}
+						</div>
+					}
+				</div>
+				<h2>Assets</h2>
+				<table class="data">
+					<thead><tr><th>Asset</th><th>Platform</th><th>Domain</th><th>Owner / steward</th><th>Sensitivity</th><th>Certification</th><th>Freshness</th></tr></thead>
+					<tbody>
+						for _, a := range catalog.Assets() {
+							<tr>
+								<td><a href={ templ.SafeURL("/catalogue/" + a.Key) }>{ a.Name }</a><div class="mono small muted">{ a.QualifiedName }</div></td>
+								<td>{ a.Platform }</td>
+								<td class="small">{ a.Domain }</td>
+								<td class="small">{ a.Owner }<div class="muted">{ a.Steward }</div></td>
+								<td><span class={ "pill", "sens-" + a.Sensitivity }>{ a.Sensitivity }</span></td>
+								<td><span class={ "pill", "cert-" + a.Certification }>{ a.Certification }</span></td>
+								<td class="small">{ a.Freshness }</td>
+							</tr>
+						}
+					</tbody>
+				</table>
+		}
+	}
+}
+
+templ tab(href, label string, active bool) {
+	<a class={ "tab", templ.KV("active", active) } href={ templ.SafeURL(href) } role="tab">{ label }</a>
+}
+
+templ AssetPage(d AssetData) {
+	@Layout(d.Page) {
+		<p class="crumbs"><a href="/catalogue">Data catalogue</a> › { d.Asset.Name }</p>
+		<h1>{ d.Asset.Name }</h1>
+		<p class="mono muted">{ d.Asset.Platform } · { d.Asset.QualifiedName }</p>
+		<p class="lead">{ d.Asset.Description }</p>
+		<div class="metrics">
+			<div class="metric"><div class="l">Domain</div><div class="n sm">{ d.Asset.Domain }</div></div>
+			<div class="metric"><div class="l">Sensitivity</div><div class="n sm">{ d.Asset.Sensitivity }</div></div>
+			<div class="metric"><div class="l">Certification</div><div class="n sm">{ d.Asset.Certification }</div></div>
+			<div class="metric"><div class="l">Freshness</div><div class="n sm">{ d.Asset.Freshness }</div></div>
+		</div>
+		<p class="small">Owner <strong>{ d.Asset.Owner }</strong> · steward <strong>{ d.Asset.Steward }</strong>
+			if d.Asset.Integration != "" {
+				· connector <a href={ templ.SafeURL("/integrations/" + d.Asset.Integration) }>{ d.Asset.Platform } (stub)</a>
+			}
+		</p>
+		<h2>Fields</h2>
+		<table class="data">
+			<thead><tr><th>Field</th><th>Type</th><th>Description</th><th>Classification</th><th>Glossary term</th></tr></thead>
+			<tbody>
+				for _, f := range d.Asset.Fields {
+					<tr>
+						<td class="mono">{ f.Name }</td>
+						<td class="mono small">{ f.Type }</td>
+						<td class="small">{ f.Description }</td>
+						<td><span class={ "pill", "sens-" + f.Classification }>{ f.Classification }</span></td>
+						<td class="small">
+							if f.Term != "" {
+								<a href={ templ.SafeURL("/catalogue?tab=glossary#" + f.Term) }>{ termName(f.Term) }</a>
+							}
+						</td>
+					</tr>
+				}
+			</tbody>
+		</table>
+		<div class="compare">
+			<div>
+				<h2>Upstream</h2>
+				if len(d.Up) == 0 {
+					<p class="muted small">A system of record; nothing upstream in this catalogue.</p>
+				}
+				for _, e := range d.Up {
+					@edgeCard(e, e.From)
+				}
+			</div>
+			<div>
+				<h2>Downstream</h2>
+				if len(d.Down) == 0 {
+					<p class="muted small">No consumers registered.</p>
+				}
+				for _, e := range d.Down {
+					@edgeCard(e, e.To)
+				}
+			</div>
+		</div>
+		<p class="small">Tags: { joinTitles(d.Asset.Tags) }</p>
+	}
+}
+
+templ edgeCard(e catalog.Edge, key string) {
+	<a class="card edge" href={ templ.SafeURL("/catalogue/" + key) }>
+		<strong>{ assetName(key) }</strong>
+		<div class="small muted">{ e.Operation } · evidence { e.Evidence } · confidence { fmtPct(e.Confidence) }</div>
+		<div class="small">{ e.Detail }</div>
+	</a>
+}
+
+templ Integrations(d IntegrationsData) {
+	@Layout(d.Page) {
+		<h1>Integrations</h1>
+		<p class="lead">FastMDM is built to sit next to your warehouse: read source tables, match and steward them, then publish golden records and source-to-golden crosswalks back. These connectors are <strong>preview stubs</strong> in 0.2 with the planned setup documented.</p>
+		<div class="int-grid">
+			for _, it := range integrations.All() {
+				<a class="card int-card" href={ templ.SafeURL("/integrations/" + it.Key) }>
+					<div class="row between"><span class={ "logo big", "logo-" + it.Key }></span><span class="pill stub">{ it.Status }</span></div>
+					<h3>{ it.Name }</h3>
+					<p class="small">{ it.Summary }</p>
+					<p class="muted small">Reads { it.Reads }</p>
+				</a>
+			}
+		</div>
+	}
+}
+
+templ IntegrationPage(d IntegrationData) {
+	@Layout(d.Page) {
+		<p class="crumbs"><a href="/integrations">Integrations</a> › { d.It.Name }</p>
+		<div class="row between">
+			<h1><span class={ "logo big", "logo-" + d.It.Key }></span> { d.It.Name }</h1>
+			<span class="pill stub">preview stub · coming soon</span>
+		</div>
+		<p class="lead">{ d.It.Summary }</p>
+		<div class="notice info">This connector is a stub. The steps, grants and settings below are the planned setup. FastMDM does not connect to { d.It.Name } yet and stores no credentials.</div>
+		<div class="metrics">
+			for _, k := range []string{"read", "write_back", "metadata", "lineage", "cdc"} {
+				<div class="metric"><div class="l">{ capName(k) }</div><div class="n sm">{ d.It.Capability[k] }</div></div>
+			}
+		</div>
+		<div class="compare">
+			<div class="card">
+				<h2>Setup</h2>
+				<ol class="steps">
+					for _, s := range d.It.Steps {
+						<li>{ s }</li>
+					}
+				</ol>
+				<p class="small"><strong>Auth:</strong> { d.It.Auth }</p>
+				<p class="small"><strong>Reads:</strong> <span class="mono">{ d.It.Reads }</span></p>
+				<p class="small"><strong>Writes back:</strong> <span class="mono">{ d.It.Writes }</span></p>
+				<p class="small muted">{ d.It.DriverNotes } · <a href={ templ.SafeURL(d.It.DocsURL) } target="_blank" rel="noopener">vendor docs</a></p>
+			</div>
+			<div class="card">
+				<h2>Connection settings</h2>
+				<form class="stack" hx-post={ "/integrations/" + d.It.Key + "/test" } hx-params="none" hx-target="#test-result" hx-swap="innerHTML">
+					for _, f := range d.It.Fields {
+						<label>
+							{ f.Label }
+							if f.Secret {
+								<input type="password" name={ f.Key } placeholder="from your secret manager" autocomplete="off"/>
+							} else {
+								<input type="text" name={ f.Key } placeholder={ f.Example } autocomplete="off"/>
+							}
+							if f.Help != "" {
+								<span class="help">{ f.Help }</span>
+							}
+						</label>
+					}
+					<button class="btn secondary" type="submit">Test connection</button>
+					<div id="test-result" class="small"></div>
+				</form>
+			</div>
+		</div>
+		for _, sn := range d.It.Snippets {
+			<h2>{ sn.Title }</h2>
+			<div class="code"><button class="copy" type="button" data-copy>Copy</button><pre><code class={ "lang-" + sn.Lang }>{ sn.Code }</code></pre></div>
+		}
+	}
+}

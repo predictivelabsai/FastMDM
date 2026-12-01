@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"sort"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/predictivelabsai/FastMDM/core/model"
 )
@@ -24,6 +26,7 @@ type Memory struct {
 	attrs    map[string][]model.GoldenAttr // goldenID
 	lineage  map[string][]model.LineageEvent
 	audit    map[string][]model.AuditEvent
+	users    map[string]model.User
 }
 
 func NewMemory() *Memory {
@@ -41,6 +44,7 @@ func NewMemory() *Memory {
 		attrs:    map[string][]model.GoldenAttr{},
 		lineage:  map[string][]model.LineageEvent{},
 		audit:    map[string][]model.AuditEvent{},
+		users:    map[string]model.User{},
 	}
 }
 
@@ -327,4 +331,86 @@ func (m *Memory) ListAudit(_ context.Context, workspaceID string, limit int) ([]
 		all = all[:limit]
 	}
 	return all, nil
+}
+
+func (m *Memory) DeleteWorkspace(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.deleteLocked(id)
+	return nil
+}
+
+func (m *Memory) DeleteWorkspacesBefore(_ context.Context, t time.Time) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for id, ws := range m.ws {
+		if !ws.CreatedAt.Before(t) {
+			continue
+		}
+		n++
+		m.deleteLocked(id)
+	}
+	return n, nil
+}
+
+func (m *Memory) deleteLocked(id string) {
+	{
+		delete(m.ws, id)
+		for _, g := range m.goldens[id] {
+			delete(m.attrs, g.ID)
+		}
+		for k := range m.rowIndex {
+			if strings.HasPrefix(k, id+"/") {
+				delete(m.rowIndex, k)
+			}
+		}
+		for _, mp := range []any{m.sources, m.files, m.rows, m.truth, m.cands, m.tasks, m.clusters, m.goldens, m.lineage, m.audit} {
+			switch v := mp.(type) {
+			case map[string][]model.Source:
+				delete(v, id)
+			case map[string][]model.SourceFile:
+				delete(v, id)
+			case map[string][]model.Row:
+				delete(v, id)
+			case map[string][]model.EvalTruth:
+				delete(v, id)
+			case map[string][]model.Candidate:
+				delete(v, id)
+			case map[string][]model.StewardTask:
+				delete(v, id)
+			case map[string][]model.Cluster:
+				delete(v, id)
+			case map[string][]model.Golden:
+				delete(v, id)
+			case map[string][]model.LineageEvent:
+				delete(v, id)
+			case map[string][]model.AuditEvent:
+				delete(v, id)
+			}
+		}
+	}
+}
+
+func (m *Memory) UpsertUser(_ context.Context, u model.User) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if old, ok := m.users[u.Email]; ok && u.CreatedAt.IsZero() {
+		u.CreatedAt = old.CreatedAt
+	}
+	if u.CreatedAt.IsZero() {
+		u.CreatedAt = time.Now().UTC()
+	}
+	m.users[u.Email] = u
+	return nil
+}
+
+func (m *Memory) GetUser(_ context.Context, email string) (model.User, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	u, ok := m.users[email]
+	if !ok {
+		return u, ErrNotFound
+	}
+	return u, nil
 }

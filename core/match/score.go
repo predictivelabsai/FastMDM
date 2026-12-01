@@ -1,6 +1,8 @@
 package match
 
 import (
+	"strings"
+
 	"github.com/predictivelabsai/FastMDM/core/normalize"
 )
 
@@ -41,6 +43,13 @@ func Score(a, b Record) Features {
 	f := Features{
 		NameJW:       JaroWinkler(a.NormalizedName, b.NormalizedName),
 		TokenJaccard: TokenJaccard(a.NormalizedName, b.NormalizedName),
+	}
+	// "NORD TIDE" vs "NORDTIDE": compare with spaces removed too.
+	sa, sb := strings.ReplaceAll(a.NormalizedName, " ", ""), strings.ReplaceAll(b.NormalizedName, " ", "")
+	if sa != "" && sa == sb {
+		f.NameJW, f.TokenJaccard = 1, 1
+	} else if jw := JaroWinkler(sa, sb); jw > f.NameJW {
+		f.NameJW = jw
 	}
 	if a.Address != "" && b.Address != "" {
 		f.AddressJW = JaroWinkler(a.Address, b.Address)

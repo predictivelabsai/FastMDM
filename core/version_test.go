@@ -10,8 +10,8 @@ func TestParseVersionFile(t *testing.T) {
 	if v != "0.1.0" || d != "2026-11-30" {
 		t.Fatalf("got %s %s", v, d)
 	}
-	if Version != "0.1.0" {
-		t.Fatalf("embedded version %s", Version)
+	if _, _, err := ParseVersionFile(versionFile); err != nil || Version == "" || Released == "" {
+		t.Fatalf("embedded VERSION invalid: %q %q %v", Version, Released, err)
 	}
 }
 

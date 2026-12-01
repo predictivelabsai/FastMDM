@@ -1,0 +1,173 @@
+package views
+
+import (
+	"github.com/predictivelabsai/FastMDM/core/agent"
+	"github.com/predictivelabsai/FastMDM/core/artifact"
+)
+
+templ Chat(d ChatData) {
+	@Layout(d.Page) {
+		<section class="chat" id="chat" data-has-data={ boolStr(d.HasData) }>
+			<header class="chat-head">
+				<div>
+					<div class="chat-title">Steward assistant</div>
+					<div class="chat-sub muted small" id="ws-status">
+						if d.HasData {
+							{ fmtInt(d.Rows) } source records · { fmtInt(d.Goldens) } golden · { fmtInt(d.OpenTasks) } to review
+						} else {
+							Empty workspace. Load the demo or upload a file.
+						}
+					</div>
+				</div>
+				<div class="chat-tools">
+					<a class="btn ghost small" href="/sources/template.xlsx" title="Excel template for uploads">Template</a>
+					<button class="btn ghost small" type="button" data-canvas-toggle title="Show or hide the canvas">Canvas</button>
+				</div>
+			</header>
+			<div class="thread" id="thread" aria-live="polite">
+				if len(d.Turns) == 0 {
+					<div class="welcome" id="welcome">
+						<h1>Reconcile counterparties by talking to your data</h1>
+						<p class="lead">Ask in plain language. FastMDM matches legal entities across KYC, core banking, markets and payments, builds golden records with lineage, and puts tables and charts on the canvas so you can download them.</p>
+						<div class="cards" id="suggest-cards">
+							for _, s := range d.Cards {
+								<button class={ "card-s", templ.KV("primary", s.Primary) } type="button" data-prompt={ s.Prompt }>
+									<span class="card-t">{ s.Title }</span>
+									<span class="card-d">{ s.Sub }</span>
+								</button>
+							}
+						</div>
+					</div>
+				}
+				for _, t := range d.Turns {
+					@turn(t)
+				}
+			</div>
+			<div class="chips" id="chips">
+				for _, s := range d.Chips {
+					<button class="chip" type="button" data-prompt={ s }>{ s }</button>
+				}
+			</div>
+			<form class="composer" id="chat-form" autocomplete="off">
+				<input type="file" id="chat-file" name="file" accept=".csv,.xlsx,.xls,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden/>
+				<button class="plus" type="button" id="chat-plus" title="Upload Excel or CSV into the chat" aria-label="Upload a file">+</button>
+				<textarea name="message" id="chat-input" rows="1" placeholder="Ask about counterparties, the review queue, lineage, the catalogue…" maxlength="4000"></textarea>
+				<button class="send" type="submit" id="chat-send" aria-label="Send">↑</button>
+				<button class="stop" type="button" id="chat-stop" hidden aria-label="Stop">■</button>
+			</form>
+			<div class="composer-note muted small">
+				if d.LLMEnabled {
+					Answers stream from Grok with tools into the MDM engine. Check important decisions.
+				} else {
+					The language model is off, so the built-in assistant answers. Steward actions still work.
+				}
+			</div>
+		</section>
+		<aside class="canvas" id="canvas" aria-label="Canvas">
+			<header class="canvas-head">
+				<div class="canvas-title-wrap">
+					<div class="canvas-kicker">Canvas</div>
+					<select id="canvas-history" aria-label="Canvas history">
+						if len(d.Recent) == 0 {
+							<option value="">Nothing yet</option>
+						}
+						for _, a := range d.Recent {
+							<option value={ a.ID }>{ a.Title }</option>
+						}
+					</select>
+				</div>
+				<div class="canvas-actions">
+					<a class="btn ghost small" id="dl-csv" href="#" hidden download>CSV</a>
+					<a class="btn ghost small" id="dl-xlsx" href="#" hidden download>Excel</a>
+					<button class="icon-btn" type="button" data-canvas-wide title="Expand or shrink the canvas" aria-label="Expand canvas">⤢</button>
+					<button class="icon-btn" type="button" data-canvas-close title="Collapse the canvas" aria-label="Collapse canvas">×</button>
+				</div>
+			</header>
+			<div class="canvas-body" id="canvas-body" data-first={ firstID(d.Recent) }>
+				<div class="canvas-empty">
+					<p><strong>Results appear here.</strong></p>
+					<p class="muted small">Queues, golden records, lineage, charts and catalogue lookups open on the canvas. Every table can be downloaded as CSV or Excel.</p>
+				</div>
+			</div>
+		</aside>
+		<button class="canvas-tab" id="canvas-tab" type="button" data-canvas-open title="Open the canvas">Canvas ‹</button>
+	}
+}
+
+templ turn(t agent.Turn) {
+	if t.Role == "user" {
+		<div class="msg user"><div class="bubble">{ t.Text }</div></div>
+	} else {
+		<div class="msg bot">
+			<div class="avatar">M</div>
+			<div class="bubble">
+				<div class="md">{ t.Text }</div>
+				if len(t.Artifacts) > 0 {
+					<div class="tools-done muted small">On the canvas: { joinTitles(t.Artifacts) }</div>
+				}
+			</div>
+		</div>
+	}
+}
+
+// CanvasItem renders one artifact for the canvas pane.
+templ CanvasItem(a *artifact.Artifact) {
+	<article class={ "art", "art-" + a.Kind } data-id={ a.ID } data-title={ a.Title } data-tabular={ boolStr(a.Tabular()) }>
+		<h2 class="art-title">{ a.Title }</h2>
+		if a.Subtitle != "" {
+			<p class="art-sub muted small">{ a.Subtitle }</p>
+		}
+		if a.Flow != nil {
+			<div class="flow">
+				<div class="flow-sources">
+					for _, s := range a.Flow.Sources {
+						<div class={ "flow-node", "src-" + s.Kind }><div class="fn-t">{ s.Title }</div><div class="fn-s">{ s.Sub }</div></div>
+					}
+				</div>
+				<div class="flow-arrow" aria-hidden="true"><span>match</span><span>survivorship</span></div>
+				<div class="flow-node golden"><div class="fn-t">{ a.Flow.Target.Title }</div><div class="fn-s">{ a.Flow.Target.Sub }</div></div>
+			</div>
+		}
+		if len(a.Bars) > 0 {
+			<div class="bars">
+				for _, b := range a.Bars {
+					<div class="bar-row">
+						<div class="bar-l">{ b.Label }</div>
+						<div class="bar-track"><div class="bar-fill" style={ barWidth(a.Bars, b.Value) }></div></div>
+						<div class="bar-v">{ b.Text }</div>
+					</div>
+				}
+			</div>
+		}
+		if a.Note != "" {
+			<p class="art-note">{ a.Note }</p>
+		}
+		if a.Tabular() {
+			<div class="art-table">
+				<table class="data compact">
+					<thead>
+						<tr>
+							for _, c := range a.Columns {
+								<th>{ c }</th>
+							}
+						</tr>
+					</thead>
+					<tbody>
+						for i, r := range a.Rows {
+							<tr>
+								for j, c := range r {
+									if j == 0 && linkAt(a.Links, i) != "" {
+										<td><a href={ templ.SafeURL(linkAt(a.Links, i)) }>{ c }</a></td>
+									} else {
+										<td class={ cellClass(a.Columns, j) }>{ c }</td>
+									}
+								}
+							</tr>
+						}
+					</tbody>
+				</table>
+			</div>
+			<p class="muted small">{ fmtInt(len(a.Rows)) } rows · <a href={ templ.SafeURL("/artifacts/" + a.ID + ".csv") } download>CSV</a> · <a href={ templ.SafeURL("/artifacts/" + a.ID + ".xlsx") } download>Excel</a></p>
+		}
+	</article>
+}

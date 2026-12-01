@@ -75,15 +75,15 @@ func migrateDB(pool *pgxpool.Pool) error {
 }
 
 func (p *Postgres) CreateWorkspace(ctx context.Context, ws model.Workspace) error {
-	_, err := p.pool.Exec(ctx, `INSERT INTO fastmdm.workspaces (id, created_at, seed, label) VALUES ($1,$2,$3,$4)`,
-		ws.ID, ws.CreatedAt, ws.Seed, ws.Label)
+	_, err := p.pool.Exec(ctx, `INSERT INTO fastmdm.workspaces (id, created_at, seed, label, owner_email) VALUES ($1,$2,$3,$4,$5)`,
+		ws.ID, ws.CreatedAt, ws.Seed, ws.Label, ws.Owner)
 	return err
 }
 
 func (p *Postgres) GetWorkspace(ctx context.Context, id string) (model.Workspace, error) {
 	var ws model.Workspace
-	err := p.pool.QueryRow(ctx, `SELECT id, created_at, seed, label FROM fastmdm.workspaces WHERE id=$1`, id).
-		Scan(&ws.ID, &ws.CreatedAt, &ws.Seed, &ws.Label)
+	err := p.pool.QueryRow(ctx, `SELECT id, created_at, seed, label, owner_email FROM fastmdm.workspaces WHERE id=$1`, id).
+		Scan(&ws.ID, &ws.CreatedAt, &ws.Seed, &ws.Label, &ws.Owner)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ws, ErrNotFound
 	}
@@ -306,9 +306,9 @@ func (p *Postgres) ReplaceTasks(ctx context.Context, workspaceID string, tasks [
 		if _, err := tx.Exec(ctx, `DELETE FROM fastmdm.steward_tasks WHERE workspace_id=$1`, workspaceID); err != nil {
 			return err
 		}
-		for _, t := range tasks {
-			if _, err := tx.Exec(ctx, `INSERT INTO fastmdm.steward_tasks (id, workspace_id, candidate_id, status, left_id, right_id, note, decided_at)
-				VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, t.ID, t.WorkspaceID, t.CandidateID, t.Status, t.LeftID, t.RightID, t.Note, t.DecidedAt); err != nil {
+		for i, t := range tasks {
+			if _, err := tx.Exec(ctx, `INSERT INTO fastmdm.steward_tasks (id, workspace_id, candidate_id, status, left_id, right_id, note, decided_at, ord)
+				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, t.ID, t.WorkspaceID, t.CandidateID, t.Status, t.LeftID, t.RightID, t.Note, t.DecidedAt, i); err != nil {
 				return err
 			}
 		}
@@ -323,7 +323,7 @@ func (p *Postgres) ListTasks(ctx context.Context, workspaceID, status string) ([
 		q += ` AND status=$2`
 		args = append(args, status)
 	}
-	q += ` ORDER BY id`
+	q += ` ORDER BY ord, id`
 	rows, err := p.pool.Query(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -552,4 +552,39 @@ func (p *Postgres) ListAudit(ctx context.Context, workspaceID string, limit int)
 		out = append(out, ev)
 	}
 	return out, rows.Err()
+}
+
+func (p *Postgres) DeleteWorkspacesBefore(ctx context.Context, t time.Time) (int, error) {
+	// golden_attributes and lineage hang off golden ids; cascade covers attributes.
+	tag, err := p.pool.Exec(ctx, `DELETE FROM fastmdm.workspaces WHERE created_at < $1`, t)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+func (p *Postgres) UpsertUser(ctx context.Context, u model.User) error {
+	role := u.Role
+	if role == "" {
+		role = "steward"
+	}
+	_, err := p.pool.Exec(ctx, `INSERT INTO fastmdm.users (email, password_hash, role) VALUES ($1,$2,$3)
+		ON CONFLICT (email) DO UPDATE SET password_hash=EXCLUDED.password_hash, role=EXCLUDED.role, updated_at=now()`,
+		u.Email, u.PasswordHash, role)
+	return err
+}
+
+func (p *Postgres) GetUser(ctx context.Context, email string) (model.User, error) {
+	var u model.User
+	err := p.pool.QueryRow(ctx, `SELECT email, password_hash, role, created_at FROM fastmdm.users WHERE email=$1`, email).
+		Scan(&u.Email, &u.PasswordHash, &u.Role, &u.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return u, ErrNotFound
+	}
+	return u, err
+}
+
+func (p *Postgres) DeleteWorkspace(ctx context.Context, id string) error {
+	_, err := p.pool.Exec(ctx, `DELETE FROM fastmdm.workspaces WHERE id=$1`, id)
+	return err
 }

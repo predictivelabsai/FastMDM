@@ -17,6 +17,9 @@ import (
 	"time"
 
 	"github.com/predictivelabsai/FastMDM/core"
+	"github.com/predictivelabsai/FastMDM/core/agent"
+	"github.com/predictivelabsai/FastMDM/core/artifact"
+	"github.com/predictivelabsai/FastMDM/core/auth"
 	"github.com/predictivelabsai/FastMDM/core/eval"
 	"github.com/predictivelabsai/FastMDM/core/excel"
 	"github.com/predictivelabsai/FastMDM/core/llm"
@@ -38,19 +41,39 @@ type pendingFile struct {
 }
 
 type Server struct {
-	Store store.Store
-	Svc   *pipeline.Service
-	LLM   *llm.Client
-	Log   *slog.Logger
-	mu    sync.Mutex
-	pend  map[string]pendingFile
+	Store     store.Store
+	Svc       *pipeline.Service
+	LLM       *llm.Client
+	Log       *slog.Logger
+	Agent     *agent.Agent
+	Artifacts *artifact.Store
+	Signer    *auth.Signer
+	Limiter   *auth.Limiter
+	dummyHash string
+	mu        sync.Mutex
+	pend      map[string]pendingFile
 }
+
+// pendingTTL bounds how long an uploaded-but-unmapped file is kept in memory.
+const pendingTTL = 30 * time.Minute
+
+const maxPending = 64
 
 func NewServer(st store.Store, svc *pipeline.Service, client *llm.Client, log *slog.Logger) *Server {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Server{Store: st, Svc: svc, LLM: client, Log: log, pend: map[string]pendingFile{}}
+	signer, usedSecret := auth.NewSigner(os.Getenv("SESSION_SECRET"), 12*time.Hour)
+	if !usedSecret {
+		log.Warn("SESSION_SECRET not set; using a random per-process secret (sessions end on restart)")
+	}
+	arts := artifact.NewStore(2000)
+	dh, _ := auth.HashPassword(newToken())
+	return &Server{
+		Store: st, Svc: svc, LLM: client, Log: log, pend: map[string]pendingFile{},
+		Agent: agent.New(st, svc, client, arts), Artifacts: arts,
+		Signer: signer, Limiter: auth.NewLimiter(8, 15*time.Minute), dummyHash: dh,
+	}
 }
 
 func (s *Server) Routes() http.Handler {
@@ -62,7 +85,24 @@ func (s *Server) Routes() http.Handler {
 		panic(err)
 	}
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(sub))))
-	mux.Handle("GET /", http.HandlerFunc(s.home))
+	mux.Handle("GET /login", http.HandlerFunc(s.loginForm))
+	mux.Handle("POST /login", http.HandlerFunc(s.loginPost))
+	mux.Handle("POST /logout", http.HandlerFunc(s.logout))
+	mux.Handle("GET /favicon.ico", http.RedirectHandler("/static/favicon.svg", http.StatusMovedPermanently))
+	mux.Handle("GET /{$}", http.HandlerFunc(s.chatPage))
+	mux.Handle("GET /chat/new", http.HandlerFunc(s.chatNew))
+	mux.Handle("POST /chat/stream", http.HandlerFunc(s.chatStream))
+	mux.Handle("POST /chat/upload", http.HandlerFunc(s.chatUpload))
+	mux.Handle("GET /chat/status", http.HandlerFunc(s.chatStatus))
+	mux.Handle("GET /canvas/{id}", http.HandlerFunc(s.canvasItem))
+	mux.Handle("GET /artifacts/{file}", http.HandlerFunc(s.artifactFile))
+	mux.Handle("GET /export/{file}", http.HandlerFunc(s.export))
+	mux.Handle("GET /overview", http.HandlerFunc(s.home))
+	mux.Handle("GET /catalogue", http.HandlerFunc(s.catalogue))
+	mux.Handle("GET /catalogue/{key}", http.HandlerFunc(s.asset))
+	mux.Handle("GET /integrations", http.HandlerFunc(s.integrations))
+	mux.Handle("GET /integrations/{key}", http.HandlerFunc(s.integration))
+	mux.Handle("POST /integrations/{key}/test", http.HandlerFunc(s.integrationTest))
 	mux.Handle("POST /demo/load", http.HandlerFunc(s.loadDemo))
 	mux.Handle("GET /sources", http.HandlerFunc(s.sources))
 	mux.Handle("GET /sources/template.xlsx", http.HandlerFunc(s.templateXLSX))
@@ -79,7 +119,8 @@ func (s *Server) Routes() http.Handler {
 	mux.Handle("GET /golden/{id}/lineage", http.HandlerFunc(s.lineage))
 	mux.Handle("GET /audit", http.HandlerFunc(s.audit))
 	mux.Handle("GET /evals", http.HandlerFunc(s.evals))
-	return securityHeaders(mux)
+	mux.Handle("GET /", http.HandlerFunc(http.NotFound))
+	return securityHeaders(sameOrigin(s.requireAuth(mux)))
 }
 
 func securityHeaders(h http.Handler) http.Handler {
@@ -87,6 +128,11 @@ func securityHeaders(h http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+		}
 		h.ServeHTTP(w, r)
 	})
 }
@@ -108,8 +154,10 @@ func (s *Server) page(r *http.Request, title, nav string) views.Page {
 		Version:    core.Display(),
 		LLMEnabled: s.LLM != nil && s.LLM.Enabled(),
 		StoreKind:  s.Store.Kind(),
+		User:       userFrom(r),
 	}
-	if id := workspaceID(r); id != "" {
+	if ws, ok := s.currentWS(r); ok {
+		id := ws.ID
 		p.WorkspaceID = id
 		if tasks, err := s.Store.ListTasks(r.Context(), id, "open"); err == nil {
 			p.OpenTasks = len(tasks)
@@ -134,16 +182,12 @@ func workspaceID(r *http.Request) string {
 }
 
 func (s *Server) requireWS(w http.ResponseWriter, r *http.Request) (string, bool) {
-	id := workspaceID(r)
-	if id == "" {
-		http.Redirect(w, r, "/?err=Load+the+demo+first+to+create+a+workspace.", http.StatusSeeOther)
+	ws, ok := s.currentWS(r)
+	if !ok {
+		http.Redirect(w, r, "/overview?err=Load+the+demo+first+to+create+a+workspace.", http.StatusSeeOther)
 		return "", false
 	}
-	if _, err := s.Store.GetWorkspace(r.Context(), id); err != nil {
-		http.Redirect(w, r, "/?err=That+workspace+was+not+found.+Load+the+demo+again.", http.StatusSeeOther)
-		return "", false
-	}
-	return id, true
+	return ws.ID, true
 }
 
 func (s *Server) setWorkspaceCookie(w http.ResponseWriter, id string) {
@@ -158,7 +202,8 @@ func render(w http.ResponseWriter, r *http.Request, n int, err error, cmp interf
 	Render(context.Context, io.Writer) error
 }) {
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		slog.Error("render", "path", r.URL.Path, "err", err)
+		http.Error(w, "Something went wrong. Please try again.", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -171,13 +216,10 @@ func render(w http.ResponseWriter, r *http.Request, n int, err error, cmp interf
 }
 
 func (s *Server) home(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" {
-		http.NotFound(w, r)
-		return
-	}
-	d := views.HomeData{Page: s.page(r, "Home", "home")}
-	if id := workspaceID(r); id != "" {
-		if _, err := s.Store.GetWorkspace(r.Context(), id); err == nil {
+	d := views.HomeData{Page: s.page(r, "Overview", "home")}
+	if ws, ok := s.currentWS(r); ok {
+		id := ws.ID
+		{
 			d.HasWS = true
 			rows, _ := s.Store.ListRows(r.Context(), id)
 			goldens, _ := s.Store.ListGoldens(r.Context(), id)
@@ -199,14 +241,20 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) loadDemo(w http.ResponseWriter, r *http.Request) {
-	ws, _, err := s.Svc.LoadDemo(r.Context(), 0)
+	var err error
+	var ws model.Workspace
+	if cur, ok := s.currentWS(r); ok {
+		ws, _, err = s.Svc.ResetDemo(r.Context(), cur.ID, userFrom(r), 0)
+	} else {
+		ws, _, err = s.Svc.LoadDemoFor(r.Context(), 0, userFrom(r))
+	}
 	if err != nil {
 		s.Log.Error("load demo", "err", err)
-		http.Redirect(w, r, "/?err=Could+not+load+the+demo.", http.StatusSeeOther)
+		http.Redirect(w, r, "/overview?err=Could+not+load+the+demo.", http.StatusSeeOther)
 		return
 	}
 	s.setWorkspaceCookie(w, ws.ID)
-	http.Redirect(w, r, "/?notice=Demo+workspace+loaded.", http.StatusSeeOther)
+	http.Redirect(w, r, "/overview?notice=Demo+workspace+loaded.", http.StatusSeeOther)
 }
 
 func (s *Server) sources(w http.ResponseWriter, r *http.Request) {
@@ -216,7 +264,7 @@ func (s *Server) sources(w http.ResponseWriter, r *http.Request) {
 	}
 	srcs, err := s.Store.ListSources(r.Context(), id)
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		s.fail(w, r, err)
 		return
 	}
 	rows, _ := s.Store.ListRows(r.Context(), id)
@@ -231,7 +279,7 @@ func (s *Server) sources(w http.ResponseWriter, r *http.Request) {
 func (s *Server) templateXLSX(w http.ResponseWriter, r *http.Request) {
 	b, err := excel.TemplateXLSX()
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		s.fail(w, r, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
@@ -273,7 +321,8 @@ func (s *Server) uploadPost(w http.ResponseWriter, r *http.Request) {
 	}
 	token := newToken()
 	s.mu.Lock()
-	s.pend[token] = pendingFile{Table: tab, Filename: hdr.Filename, At: time.Now()}
+	s.purgePendingLocked(time.Now())
+	s.pend[token] = pendingFile{Table: tab, Filename: sanitizeFilename(hdr.Filename), At: time.Now()}
 	s.mu.Unlock()
 	preview := tab.Rows
 	if len(preview) > 8 {
@@ -297,6 +346,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 	}
 	token := r.FormValue("token")
 	s.mu.Lock()
+	s.purgePendingLocked(time.Now())
 	pend, okp := s.pend[token]
 	if okp {
 		delete(s.pend, token)
@@ -312,7 +362,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 	}
 	src, err := s.ensureUploadSource(r.Context(), id)
 	if err != nil {
-		http.Redirect(w, r, "/sources?err="+urlQuery(err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/sources?err=Could+not+register+the+upload+source.", http.StatusSeeOther)
 		return
 	}
 	file := model.SourceFile{
@@ -325,7 +375,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	file.RowCount = len(rows)
-	if _, err := s.Svc.IngestRows(r.Context(), id, rows, file, "demo"); err != nil {
+	if _, err := s.Svc.IngestRows(r.Context(), id, rows, file, "upload:"+userFrom(r)); err != nil {
 		s.Log.Error("ingest", "err", err)
 		http.Redirect(w, r, "/sources?err=Ingest+failed.", http.StatusSeeOther)
 		return
@@ -352,7 +402,7 @@ func (s *Server) records(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := s.Store.ListRows(r.Context(), id)
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		s.fail(w, r, err)
 		return
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
@@ -424,7 +474,7 @@ func (s *Server) queue(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := s.queueItems(r.Context(), id, "open")
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		s.fail(w, r, err)
 		return
 	}
 	render(w, r, 0, nil, views.Queue(views.QueueData{Page: s.page(r, "Review queue", "queue"), Tasks: items}))
@@ -437,7 +487,7 @@ func (s *Server) task(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := s.queueItems(r.Context(), id, "")
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		s.fail(w, r, err)
 		return
 	}
 	var item views.QueueItem
@@ -482,7 +532,7 @@ func (s *Server) goldens(w http.ResponseWriter, r *http.Request) {
 	}
 	goldens, err := s.Store.ListGoldens(r.Context(), id)
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		s.fail(w, r, err)
 		return
 	}
 	clusters, _ := s.Store.ListClusters(r.Context(), id)
@@ -548,7 +598,7 @@ func (s *Server) lineage(w http.ResponseWriter, r *http.Request) {
 	}
 	evs, err := s.Store.ListLineage(r.Context(), id, g.ID)
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		s.fail(w, r, err)
 		return
 	}
 	rows := map[string]model.Row{}
@@ -573,7 +623,7 @@ func (s *Server) audit(w http.ResponseWriter, r *http.Request) {
 	}
 	evs, err := s.Store.ListAudit(r.Context(), id, 200)
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		s.fail(w, r, err)
 		return
 	}
 	render(w, r, 0, nil, views.Audit(views.AuditData{Page: s.page(r, "Audit", "audit"), Events: evs}))
@@ -586,7 +636,7 @@ func (s *Server) evals(w http.ResponseWriter, r *http.Request) {
 	}
 	rep, err := eval.Run(r.Context(), s.Store, id)
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		s.fail(w, r, err)
 		return
 	}
 	render(w, r, 0, nil, views.Evals(views.EvalsData{Page: s.page(r, "Evals", "evals"), Report: rep}))
@@ -600,4 +650,54 @@ func newToken() string {
 
 func urlQuery(s string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(s, " ", "+"), "&", "+")
+}
+
+// purgePendingLocked drops expired uploads and caps the map size. Caller holds s.mu.
+func (s *Server) purgePendingLocked(now time.Time) {
+	for k, p := range s.pend {
+		if now.Sub(p.At) > pendingTTL {
+			delete(s.pend, k)
+		}
+	}
+	for len(s.pend) >= maxPending {
+		var oldK string
+		var oldT time.Time
+		for k, p := range s.pend {
+			if oldK == "" || p.At.Before(oldT) {
+				oldK, oldT = k, p.At
+			}
+		}
+		delete(s.pend, oldK)
+	}
+}
+
+// Janitor deletes workspaces older than ttl, now and then once a day.
+func (s *Server) Janitor(ctx context.Context, ttl time.Duration) {
+	run := func() {
+		n, err := s.Store.DeleteWorkspacesBefore(ctx, time.Now().Add(-ttl))
+		if err != nil {
+			s.Log.Warn("workspace cleanup", "err", err)
+			return
+		}
+		if n > 0 {
+			s.Log.Info("workspace cleanup", "deleted", n)
+		}
+	}
+	run()
+	t := time.NewTicker(24 * time.Hour)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			run()
+		}
+	}
+}
+
+// fail logs the real error and shows a generic message.
+func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
+	s.Log.Error("request failed", "path", r.URL.Path, "err", err)
+	http.Error(w, "Something went wrong. Please try again.", http.StatusInternalServerError)
 }
